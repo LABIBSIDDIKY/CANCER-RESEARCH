@@ -1,0 +1,140 @@
+<mxfile host="app.diagrams.net">
+  <diagram name="ER Schema - LS-SN Model" id="er_schema">
+    <mxGraphModel dx="1200" dy="800" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1169" pageHeight="827">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+
+        <!-- Title -->
+        <mxCell id="t1" value="LS-SN Model — Entity-Relationship (ER) &amp; Data Schema" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=18;fontStyle=1;fontColor=#18365C;" vertex="1" parent="1">
+          <mxGeometry x="40" y="25" width="700" height="35" as="geometry"/>
+        </mxCell>
+
+        <!-- Entity: DATASET_CONFIG -->
+        <mxCell id="e_cfg" value="DATASET_CONFIG (Cell 2)" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=28;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="230" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_cfg1" value="+ dataset_file : STRING [PK]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;fontStyle=1;" vertex="1" parent="e_cfg">
+          <mxGeometry y="28" width="230" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_cfg2" value="target_col, target_map, class_names" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_cfg">
+          <mxGeometry y="52" width="230" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_cfg3" value="tier1_biomarkers[], tier2_biomarkers[]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_cfg">
+          <mxGeometry y="76" width="230" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_cfg4" value="center_col, stage_col, norm_ref_col" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_cfg">
+          <mxGeometry y="100" width="230" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_cfg5" value="seed=42, target_sens=0.90, n_inner=3" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_cfg">
+          <mxGeometry y="124" width="230" height="24" as="geometry"/>
+        </mxCell>
+
+        <!-- Entity: RUNTIME_PROFILE -->
+        <mxCell id="e_prof" value="RUNTIME_PROFILE (Auto-Scaler)" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=28;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="330" y="90" width="240" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_p1" value="+ profile_id : STRING [PK]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;fontStyle=1;" vertex="1" parent="e_prof">
+          <mxGeometry y="28" width="240" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_p2" value="regime (&lt;=1k, 1-10k, 10-100k, &gt;100k)" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_prof">
+          <mxGeometry y="52" width="240" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_p3" value="cv_mode, n_outer_splits, n_repeats" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_prof">
+          <mxGeometry y="76" width="240" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_p4" value="n_jobs, dtype (float64/float32)" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_prof">
+          <mxGeometry y="100" width="240" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_p5" value="hgb_grid, use_svm, use_ebm, shap_cap" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_prof">
+          <mxGeometry y="124" width="240" height="24" as="geometry"/>
+        </mxCell>
+
+        <!-- Entity: PATIENT_RECORD -->
+        <mxCell id="e_pat" value="PATIENT_RECORD" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=28;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="1">
+          <mxGeometry x="640" y="90" width="230" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_pat1" value="+ patient_idx : INT [PK]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;fontStyle=1;" vertex="1" parent="e_pat">
+          <mxGeometry y="28" width="230" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_pat2" value="y : {0=Normal, 1=Benign, 2=Severe}" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_pat">
+          <mxGeometry y="52" width="230" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_pat3" value="center_id [FK -> CENTER_COHORT]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_pat">
+          <mxGeometry y="76" width="230" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_pat4" value="stage_group : {Early, Late, Other}" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_pat">
+          <mxGeometry y="100" width="230" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_pat5" value="sex_bin, age, ref_val, tier1/2 vals" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_pat">
+          <mxGeometry y="124" width="230" height="24" as="geometry"/>
+        </mxCell>
+
+        <!-- Entity: CENTER_COHORT -->
+        <mxCell id="e_cen" value="CENTER_COHORT" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=28;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#e1d5e7;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="920" y="90" width="200" height="122" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_c1" value="+ center_id : STRING [PK]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;fontStyle=1;" vertex="1" parent="e_cen">
+          <mxGeometry y="28" width="200" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_c2" value="missingness_rate_by_feature" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_cen">
+          <mxGeometry y="52" width="200" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_c3" value="audit_role : {Primary, LOCO, All}" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_cen">
+          <mxGeometry y="76" width="200" height="24" as="geometry"/>
+        </mxCell>
+
+        <!-- Entity: MODEL_RUN_METRIC -->
+        <mxCell id="e_met" value="MODEL_RUN_METRIC" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=28;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="330" y="360" width="260" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_m1" value="+ run_id : STRING [PK]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;fontStyle=1;" vertex="1" parent="e_met">
+          <mxGeometry y="28" width="260" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_m2" value="model_name, track : {A, A_NoAge, B}" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_met">
+          <mxGeometry y="52" width="260" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_m3" value="Acc@tau, Acc@arg, Macro-F1, MCC, QWK" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_met">
+          <mxGeometry y="76" width="260" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_m4" value="Sens, Spec, FPR, FNR, FP:FN, LR+, LR-" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_met">
+          <mxGeometry y="100" width="260" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_m5" value="ROC-AUC, PR-AUC, Brier, ECE, Early/Late" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_met">
+          <mxGeometry y="124" width="260" height="24" as="geometry"/>
+        </mxCell>
+
+        <!-- Entity: XAI_AND_REPORT_OUTPUT -->
+        <mxCell id="e_rep" value="XAI_AND_REPORT_OUTPUT" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=28;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#e6eef8;strokeColor=#2c5aa0;" vertex="1" parent="1">
+          <mxGeometry x="660" y="360" width="260" height="146" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_r1" value="+ artifact_id : STRING [PK]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;fontStyle=1;" vertex="1" parent="e_rep">
+          <mxGeometry y="28" width="260" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_r2" value="stage1_shap, stage2_shap, faithfulness" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_rep">
+          <mxGeometry y="52" width="260" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_r3" value="lime_tp_fp_cases, counterfactual_shift" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_rep">
+          <mxGeometry y="76" width="260" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_r4" value="PDF Report, CSV, LaTeX (.tex), 300DPI PNGs" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacingLeft=8;fontSize=11;" vertex="1" parent="e_rep">
+          <mxGeometry y="100" width="260" height="24" as="geometry"/>
+        </mxCell>
+
+        <!-- Relationships -->
+        <mxCell id="rel1" value="1 : 1" style="endArrow=none;html=1;strokeWidth=1.5;" edge="1" parent="1" source="e_cfg" target="e_prof">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rel2" value="1 : N" style="endArrow=none;html=1;strokeWidth=1.5;" edge="1" parent="1" source="e_cen" target="e_pat">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rel3" value="N : M" style="endArrow=none;html=1;strokeWidth=1.5;" edge="1" parent="1" source="e_pat" target="e_met">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rel4" value="1 : N" style="endArrow=none;html=1;strokeWidth=1.5;" edge="1" parent="1" source="e_met" target="e_rep">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
