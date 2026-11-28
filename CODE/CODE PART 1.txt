@@ -1,0 +1,3 @@
+!pip install -q fpdf2 shap lime catboost interpret
+# Optional (for Tabular Foundation Model benchmark on GPU/CPU):
+# !pip install -q tabicl

@@ -1,0 +1,106 @@
+import os
+import numpy as np
+import pandas as pd
+
+# =====================================================================
+# EASY DATASET SWITCHER — JUST TYPE YOUR CSV FILENAME HERE
+# =====================================================================
+DATASET_FILE = "debernardi_2020.csv"   # <-- Change ONLY this line to switch datasets
+TARGET_COL   = None                    # <-- Leave None for presets/auto-detect, or set e.g. "diagnosis"
+TIER2_COLS   = []                      # <-- Optional: extra blood/invasive columns, e.g. ["plasma_CA19_9"]
+CENTER_COL   = None                    # <-- Optional: hospital/site column if your CSV has one
+
+PRESETS = {
+    "debernardi_2020.csv": {
+        "name": "Debernardi_2020_PDAC",
+        "target_col": "diagnosis",
+        "target_map": {1: 0, 2: 1, 3: 2},
+        "class_names": ["Healthy", "Benign", "PDAC"],
+        "center_col": "sample_origin",
+        "primary_center": "BPTB",
+        "loco_centers": ["ESP", "LIV"],
+        "stage_col": "stage",
+        "early_stages": ["I", "IA", "IB", "II", "IIA", "IIB"],
+        "late_stages": ["III", "IIIA", "IIIB", "IV"],
+        "sex_col": "sex",
+        "age_col": "age",
+        "norm_ref_col": "creatinine",
+        "tier1_biomarkers": ["LYVE1", "REG1B", "TFF1"],
+        "tier2_biomarkers": ["plasma_CA19_9"],
+    },
+    "hcvdat0.csv": {  # UCI Hepatitis C (HCV)
+        "name": "UCI_Hepatitis_C",
+        "target_col": "Category",
+        "target_map": {"0=Blood Donor": 0, "0s=suspect Blood Donor": 0, "1=Hepatitis": 1, "2=Fibrosis": 1, "3=Cirrhosis": 2},
+        "class_names": ["Donor", "Hep_Fibrosis", "Cirrhosis"],
+        "sex_col": "Sex",
+        "age_col": "Age",
+        "tier1_biomarkers": ["ALB", "ALP", "ALT", "AST", "BIL"],
+        "tier2_biomarkers": ["CHE", "CHOL", "CREA", "GGT", "PROT"],
+    },
+    "fetal_health.csv": {  # UCI Cardiotocography / Fetal Health
+        "name": "UCI_Fetal_Health",
+        "target_col": "fetal_health",
+        "target_map": {1.0: 0, 2.0: 1, 3.0: 2},
+        "class_names": ["Normal", "Suspect", "Pathological"],
+    },
+}
+
+
+def load_config(csv_path, target_col=None, tier2_cols=None, center_col=None):
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"File '{csv_path}' not found. Upload it to your Colab Files panel first.")
+    base_name = os.path.basename(csv_path)
+    stem = os.path.splitext(base_name)[0]
+    cfg = {
+        "name": stem,
+        "csv_path": csv_path,
+        "target_col": target_col,
+        "target_map": None,
+        "class_names": None,
+        "center_col": center_col,
+        "primary_center": None,
+        "loco_centers": [],
+        "stage_col": None,
+        "early_stages": [],
+        "late_stages": [],
+        "sex_col": None,
+        "age_col": None,
+        "norm_ref_col": None,
+        "tier1_biomarkers": None,
+        "tier2_biomarkers": list(tier2_cols) if tier2_cols else [],
+        "seed": 42,
+        "target_sens": 0.90,
+        "n_inner_splits": 3,
+        "prevalences": [0.005, 0.01, 0.05, 0.337],
+        "pdf_filename": f"{stem}_LS_SN_Model_Report.pdf",
+    }
+
+    if base_name in PRESETS:
+        cfg.update(PRESETS[base_name])
+
+    df_head = pd.read_csv(csv_path)
+    if cfg["target_col"] is None:
+        for cand in ["diagnosis", "target", "label", "class", "Category", "fetal_health", "outcome"]:
+            if cand in df_head.columns:
+                cfg["target_col"] = cand
+                break
+        if cfg["target_col"] is None:
+            cfg["target_col"] = df_head.columns[-1]
+
+    if cfg["target_map"] is None:
+        uniq = sorted(df_head[cfg["target_col"]].dropna().unique().tolist())
+        if len(uniq) != 3:
+            raise ValueError(f"Expected 3 classes in '{cfg['target_col']}', found {len(uniq)}: {uniq}")
+        cfg["target_map"] = {val: i for i, val in enumerate(uniq)}
+        cfg["class_names"] = [str(val) for val in uniq]
+
+    if cfg["tier1_biomarkers"] is None:
+        exclude = {cfg["target_col"], cfg["center_col"], cfg["stage_col"], cfg["sex_col"], cfg["age_col"], cfg["norm_ref_col"]} | set(cfg["tier2_biomarkers"])
+        cfg["tier1_biomarkers"] = [c for c in df_head.select_dtypes(include=[np.number]).columns if c not in exclude]
+
+    print(f"[Auto-Config Ready] LS-SN Model | Dataset: {cfg['name']} | Target: {cfg['target_col']} | Tier-1: {len(cfg['tier1_biomarkers'])} | Tier-2: {len(cfg['tier2_biomarkers'])}")
+    return cfg
+
+
+CONFIG = load_config(DATASET_FILE, TARGET_COL, TIER2_COLS, CENTER_COL)

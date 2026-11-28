@@ -1,0 +1,310 @@
+import os
+from datetime import datetime
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from PIL import Image
+from fpdf import FPDF
+
+os.makedirs("figures", exist_ok=True)
+os.makedirs("tables", exist_ok=True)
+
+# =====================================================================
+# 1. PRIOR LITERATURE BENCHMARK TABLE (Edit any score to match exact paper)
+# =====================================================================
+# Note: Prior papers often report single-split or multi-class accuracy under
+# differing leakage/imputation protocols; compare with methodological context.
+PRIOR_LITERATURE_BENCHMARKS = [
+    {
+        "Study / Baseline": "Akmes et al. (LGBM)",
+        "Reported Acc (%)": 98.8,
+        "Protocol / Notes": "Reported 98.8% on Debernardi (N=590); check split/imputation protocol",
+    },
+    {
+        "Study / Baseline": "Akmes et al. (CatBoost)",
+        "Reported Acc (%)": 95.9,
+        "Protocol / Notes": "Reported 95.9% multi-class accuracy on Debernardi urinary cohort",
+    },
+    {
+        "Study / Baseline": "Karar et al. (1D-CNN)",
+        "Reported Acc (%)": 91.5,
+        "Protocol / Notes": "Debernardi urinary biomarkers (N=590); 1D-CNN vs MLP/RF (~75%)",
+    },
+    {
+        "Study / Baseline": "Akmes et al. (LogReg)",
+        "Reported Acc (%)": 89.4,
+        "Protocol / Notes": "Reported 89.4% linear baseline on Debernardi cohort",
+    },
+    {
+        "Study / Baseline": "Acer et al. (Early PDAC ML)",
+        "Reported Acc (%)": 88.1,
+        "Protocol / Notes": "Urinary biomarker combination ML evaluation for PDAC detection",
+    },
+    {
+        "Study / Baseline": "Akmes et al. (SVC)",
+        "Reported Acc (%)": 87.4,
+        "Protocol / Notes": "Reported 87.4% support vector baseline on Debernardi cohort",
+    },
+]
+
+
+def _parse_acc_pct(val_str):
+    """Extracts numeric percentage from strings like '84.7+/-3.2' or '84.7'."""
+    s = str(val_str).split("+/-")[0].strip().rstrip("%")
+    try:
+        return float(s)
+    except ValueError:
+        return np.nan
+
+
+def build_literature_comparison_df(res_full, res_sc=None, res_sub=None, lit_benchmarks=None):
+    if lit_benchmarks is None:
+        lit_benchmarks = PRIOR_LITERATURE_BENCHMARKS
+
+    rows = []
+    # 1. Add LS-SN Model results from Cell 3
+    sources = [("Track A (Full)", res_full)]
+    if res_sc:
+        sources.append(("Single-Center", res_sc))
+    if res_sub:
+        sources.append(("Matched Track B", res_sub))
+
+    for src_label, rdict in sources:
+        for mname, info in rdict.items():
+            if "LS-SN Model" not in mname:
+                continue
+            fm = info["folds"]
+            mean_tau = float(np.mean(fm["acc_tau"]) * 100.0)
+            std_tau = float(np.std(fm["acc_tau"], ddof=1) * 100.0) if len(fm["acc_tau"]) > 1 else 0.0
+            mean_arg = float(np.mean(fm["acc_arg"]) * 100.0)
+            std_arg = float(np.std(fm["acc_arg"], ddof=1) * 100.0) if len(fm["acc_arg"]) > 1 else 0.0
+            rows.append({
+                "Model / Study": f"{mname} [{src_label}]",
+                "Source Type": "LS-SN Model (Leakage-Safe)",
+                "Acc@tau (%)": round(mean_tau, 2),
+                "Acc@tau Display": f"{mean_tau:.1f}+/-{std_tau:.1f}%" if std_tau > 0 else f"{mean_tau:.1f}%",
+                "Acc@arg (%)": round(mean_arg, 2),
+                "Acc@arg Display": f"{mean_arg:.1f}+/-{std_arg:.1f}%" if std_arg > 0 else f"{mean_arg:.1f}%",
+                "Delta vs Mean Lit (@tau)": np.nan,
+                "Notes": f"{info['n_splits']} split(s); tau calibrated for target sensitivity",
+            })
+
+    # 2. Add prior literature benchmarks
+    for b in lit_benchmarks:
+        rep_acc = float(b["Reported Acc (%)"])
+        rows.append({
+            "Model / Study": b["Study / Baseline"],
+            "Source Type": "Prior Literature",
+            "Acc@tau (%)": rep_acc,
+            "Acc@tau Display": f"{rep_acc:.1f}%",
+            "Acc@arg (%)": rep_acc,
+            "Acc@arg Display": f"{rep_acc:.1f}%",
+            "Delta vs Mean Lit (@tau)": np.nan,
+            "Notes": b["Protocol / Notes"],
+        })
+
+    comp_df = pd.DataFrame(rows)
+    lit_only = comp_df[comp_df["Source Type"] == "Prior Literature"]["Acc@tau (%)"]
+    lit_mean = float(lit_only.mean()) if not lit_only.empty else np.nan
+
+    if np.isfinite(lit_mean):
+        for idx, r in comp_df.iterrows():
+            if r["Source Type"] == "LS-SN Model (Leakage-Safe)":
+                diff_tau = r["Acc@tau (%)"] - lit_mean
+                comp_df.loc[idx, "Delta vs Mean Lit (@tau)"] = f"{diff_tau:+.2f} pts"
+            else:
+                diff_lit = r["Acc@tau (%)"] - lit_mean
+                comp_df.loc[idx, "Delta vs Mean Lit (@tau)"] = f"{diff_lit:+.2f} pts (vs lit avg)"
+
+    return comp_df, lit_mean
+
+
+def plot_literature_accuracy_comparison(comp_df, dataset_name, lit_mean, out_name="fig_lit_accuracy_comparison.png"):
+    fig, axes = plt.subplots(1, 2, figsize=(15, 5.5))
+
+    # Left: Bar chart comparing LS-SN (@tau and @argmax) vs Prior Literature
+    plot_df = comp_df.copy()
+    labels = plot_df["Model / Study"].tolist()
+    y_pos = np.arange(len(labels))
+    bar_h = 0.36
+
+    colors_tau = ["#1f77b4" if t.startswith("LS-SN") else "#95a5a6" for t in plot_df["Source Type"]]
+    colors_arg = ["#2ecc71" if t.startswith("LS-SN") else "#bdc3c7" for t in plot_df["Source Type"]]
+
+    axes[0].barh(y_pos - bar_h / 2, plot_df["Acc@tau (%)"], height=bar_h, color=colors_tau, label="Acc@tau / Reported %")
+    axes[0].barh(y_pos + bar_h / 2, plot_df["Acc@arg (%)"], height=bar_h, color=colors_arg, alpha=0.85, label="Acc@argmax / Reported %")
+
+    if np.isfinite(lit_mean):
+        axes[0].axvline(lit_mean, color="#e74c3c", linestyle="--", lw=1.5, label=f"Literature Mean ({lit_mean:.1f}%)")
+
+    for i, val in enumerate(plot_df["Acc@tau (%)"]):
+        axes[0].text(val + 0.8, y_pos[i] - bar_h / 2, f"{val:.1f}%", va="center", fontsize=8.5, fontweight="bold")
+
+    axes[0].set_yticks(y_pos)
+    axes[0].set_yticklabels(labels, fontsize=8.5)
+    axes[0].invert_yaxis()
+    axes[0].set_xlim(0, 112)
+    axes[0].set_xlabel("Accuracy (%)")
+    axes[0].set_title(f"LS-SN Model vs. Prior Literature — {dataset_name}")
+    axes[0].legend(loc="lower right", fontsize=8)
+
+    # Right: LS-SN variants only (@tau vs @argmax)
+    lssn_df = plot_df[plot_df["Source Type"] == "LS-SN Model (Leakage-Safe)"].reset_index(drop=True)
+    if not lssn_df.empty:
+        x_idx = np.arange(len(lssn_df))
+        w = 0.35
+        axes[1].bar(x_idx - w / 2, lssn_df["Acc@tau (%)"], width=w, color="#18365C", label="Acc@tau (Sens-Calibrated)")
+        axes[1].bar(x_idx + w / 2, lssn_df["Acc@arg (%)"], width=w, color="#3498db", label="Acc@argmax (Unthresholded)")
+        for i in range(len(lssn_df)):
+            axes[1].text(x_idx[i] - w / 2, lssn_df.loc[i, "Acc@tau (%)"] + 1.0, f"{lssn_df.loc[i, 'Acc@tau (%)']:.1f}%", ha="center", fontsize=8, fontweight="bold")
+            axes[1].text(x_idx[i] + w / 2, lssn_df.loc[i, "Acc@arg (%)"] + 1.0, f"{lssn_df.loc[i, 'Acc@arg (%)']:.1f}%", ha="center", fontsize=8)
+        axes[1].set_xticks(x_idx)
+        axes[1].set_xticklabels([s.replace("LS-SN Model ", "").replace(" [", "\n[") for s in lssn_df["Model / Study"]], rotation=15, ha="right", fontsize=8)
+        axes[1].set_ylim(0, 108)
+        axes[1].set_ylabel("Accuracy (%)")
+        axes[1].set_title("LS-SN Model Operating Modes (@tau vs. @argmax)")
+        axes[1].legend(loc="lower right", fontsize=8)
+    else:
+        axes[1].text(0.5, 0.5, "No LS-SN Model rows found", ha="center", va="center")
+        axes[1].axis("off")
+
+    plt.tight_layout()
+    path = os.path.join("figures", out_name)
+    fig.savefig(path, dpi=300, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+    return path
+
+
+class LiteratureComparisonPDF(FPDF):
+    def __init__(self, title_str):
+        super().__init__(orientation="L", unit="mm", format="A4")
+        self.title_str = self._clean(title_str)
+        self.set_auto_page_break(auto=True, margin=14)
+        self.set_margins(12, 14, 12)
+
+    @staticmethod
+    def _clean(text):
+        s = str(text)
+        for k, v in {"—": "-", "–": "-", "→": "->", "≥": ">=", "≤": "<=", "Δ": "Delta ", "∞": "inf", "×": "x", "’": "'", "“": '"', "”": '"'}.items():
+            s = s.replace(k, v)
+        return s.encode("latin-1", "replace").decode("latin-1")
+
+    def header(self):
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(110, 110, 110)
+        self.cell(0, 6, f"{self.title_str}  |  Literature Accuracy Comparison", align="R")
+        self.ln(7)
+
+    def footer(self):
+        self.set_y(-11)
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(120, 120, 120)
+        self.cell(0, 6, f"Page {self.page_no()}", align="C")
+
+    def add_table(self, df, title=None):
+        if df is None or df.empty:
+            return
+        if title:
+            self.set_font("Helvetica", "B", 11)
+            self.set_text_color(24, 54, 92)
+            self.cell(273, 7, self._clean(title), ln=1)
+            self.set_text_color(25, 25, 25)
+
+        cols = list(df.columns)
+        usable_w = 273.0
+        weights = [min(max(max(len(str(c)), df[c].astype(str).map(len).max()), 8), 38) for c in cols]
+        total_w = sum(weights)
+        widths = [usable_w * (w / total_w) for w in weights]
+
+        self.set_fill_color(24, 54, 92)
+        self.set_text_color(255, 255, 255)
+        self.set_font("Helvetica", "B", 7.8)
+        for c, w in zip(cols, widths):
+            self.cell(w, 7, self._clean(c)[:32], border=1, align="C", fill=True)
+        self.ln()
+
+        self.set_font("Helvetica", "", 7.6)
+        self.set_text_color(25, 25, 25)
+        for r_idx, (_, row) in enumerate(df.iterrows()):
+            if self.get_y() + 6.5 > 192:
+                self.add_page()
+            fill = (r_idx % 2 == 1)
+            self.set_fill_color(242, 246, 252)
+            for c_idx, (c, w) in enumerate(zip(cols, widths)):
+                val = self._clean(row[c])
+                align = "L" if c_idx in (0, 1, 7) else "C"
+                self.cell(w, 6.2, val[:36] + ".." if len(val) > 38 else val, border=1, align=align, fill=fill)
+            self.ln()
+        self.ln(3)
+
+    def add_fig(self, img_path, caption="", max_h=100):
+        if not img_path or not os.path.exists(img_path):
+            return
+        with Image.open(img_path) as im:
+            w_px, h_px = im.size
+        aspect = w_px / h_px
+        avail_h = 192 - self.get_y() - (7 if caption else 2)
+        if avail_h < 50:
+            self.add_page()
+            avail_h = 192 - self.get_y() - (7 if caption else 2)
+        h = min(max_h, avail_h)
+        w = h * aspect
+        if w > 270.0:
+            w = 270.0
+            h = w / aspect
+        x = 12 + (273.0 - w) / 2.0
+        self.image(img_path, x=x, y=self.get_y(), w=w, h=h)
+        self.set_y(self.get_y() + h + 1.5)
+        if caption:
+            self.set_font("Helvetica", "I", 8.5)
+            self.set_text_color(80, 80, 80)
+            self.cell(0, 5, self._clean(caption), align="C", ln=1)
+            self.set_text_color(25, 25, 25)
+
+
+# =====================================================================
+# 2. RUN COMPARISON, EXPORT CSV/TEX & GENERATE + DOWNLOAD PDF
+# =====================================================================
+_res_full = globals().get("res_full", None)
+if _res_full is None:
+    raise RuntimeError("Run Cell 3 first so 'res_full' (and optional 'res_sc', 'res_sub', 'CONFIG') are in memory.")
+
+_cfg = globals().get("CONFIG", {"name": "Dataset", "pdf_filename": "LS_SN_Model_Report.pdf"})
+_res_sc = globals().get("res_sc", None)
+_res_sub = globals().get("res_sub", None)
+
+comp_df, lit_mean = build_literature_comparison_df(_res_full, _res_sc, _res_sub, PRIOR_LITERATURE_BENCHMARKS)
+print("\n=== LS-SN MODEL VS. PRIOR LITERATURE ACCURACY COMPARISON ===")
+print(comp_df.to_string(index=False))
+
+comp_df.to_csv("tables/ls_sn_vs_literature_accuracy.csv", index=False)
+with open("tables/ls_sn_vs_literature_accuracy.tex", "w") as f:
+    f.write(comp_df.to_latex(index=False))
+
+fig_comp_path = plot_literature_accuracy_comparison(comp_df, _cfg["name"], lit_mean)
+
+comp_pdf = LiteratureComparisonPDF(f"LS-SN Model - {_cfg['name']}")
+comp_pdf.add_page()
+comp_pdf.set_font("Helvetica", "B", 16)
+comp_pdf.set_text_color(24, 54, 92)
+comp_pdf.cell(273, 10, comp_pdf._clean(f"LS-SN Model Accuracy Comparison vs. Prior Literature ({_cfg['name']})"), ln=1)
+comp_pdf.set_font("Helvetica", "", 9.5)
+comp_pdf.set_text_color(60, 60, 60)
+comp_pdf.cell(273, 6, comp_pdf._clean(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}  |  Reference Literature Mean Accuracy: {lit_mean:.2f}%"), ln=1)
+comp_pdf.ln(2)
+
+display_cols = ["Model / Study", "Source Type", "Acc@tau Display", "Acc@arg Display", "Delta vs Mean Lit (@tau)", "Notes"]
+comp_pdf.add_table(comp_df[display_cols], "Table L1: LS-SN Model Accuracy vs. Prior Literature Benchmarks")
+comp_pdf.add_fig(fig_comp_path, "Figure L1: Accuracy comparison across LS-SN operating modes (@tau vs. @argmax) and prior studies.", max_h=95)
+
+comp_pdf_name = f"{os.path.splitext(os.path.basename(_cfg.get('pdf_filename', 'report.pdf')))[0]}_Literature_Comparison.pdf"
+comp_pdf.output(comp_pdf_name)
+print(f"\nSaved literature comparison PDF to: {comp_pdf_name}")
+
+try:
+    from google.colab import files
+    files.download(comp_pdf_name)
+    print("Colab browser download triggered for comparison PDF.")
+except ImportError:
+    print(f"Not running in Google Colab - open '{comp_pdf_name}' directly from your working directory.")

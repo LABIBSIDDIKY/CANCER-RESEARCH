@@ -1,0 +1,1416 @@
+import os
+import warnings
+from datetime import datetime
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from PIL import Image
+from scipy import stats
+from fpdf import FPDF
+
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
+from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score, average_precision_score, balanced_accuracy_score,
+    cohen_kappa_score, confusion_matrix, f1_score, log_loss,
+    matthews_corrcoef, precision_recall_curve, recall_score, roc_auc_score, roc_curve
+)
+from sklearn.model_selection import (
+    GridSearchCV, RepeatedStratifiedKFold, StratifiedKFold, StratifiedShuffleSplit
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
+os.makedirs("figures", exist_ok=True)
+os.makedirs("tables", exist_ok=True)
+
+# Optional modern ML & XAI libraries
+try:
+    import shap
+    HAS_SHAP = True
+except ImportError:
+    HAS_SHAP = False
+
+try:
+    from lime.lime_tabular import LimeTabularExplainer
+    HAS_LIME = True
+except ImportError:
+    HAS_LIME = False
+
+try:
+    from interpret.glassbox import ExplainableBoostingClassifier
+    HAS_EBM = True
+except ImportError:
+    HAS_EBM = False
+
+try:
+    from catboost import CatBoostClassifier
+    HAS_CATBOOST = True
+except ImportError:
+    HAS_CATBOOST = False
+
+try:
+    from tabicl import TabICLClassifier
+    HAS_TABICL = True
+except ImportError:
+    HAS_TABICL = False
+
+try:
+    import torch
+    HAS_GPU = torch.cuda.is_available()
+except ImportError:
+    HAS_GPU = False
+
+
+# =====================================================================
+# 1. AUTO-SCALING RUNTIME PROFILE (Zero Overhead for N <= 1,000)
+# =====================================================================
+def get_runtime_profile(n_rows, has_gpu=False):
+    if n_rows <= 1000:
+        return {
+            "regime": "SMALL (<=1k) - Full 5x5 Nested CV",
+            "cv_mode": "repeated_kfold",
+            "n_outer_splits": 5,
+            "n_outer_repeats": 5,
+            "n_jobs": 1,
+            "dtype": np.float64,
+            "hgb_grid": {"max_depth": [2, 3], "learning_rate": [0.05, 0.1], "min_samples_leaf": [15], "l2_regularization": [1.0, 5.0], "max_iter": [60]},
+            "use_svm": True,
+            "use_ebm": True,
+            "use_tabicl": True,
+            "shap_bg": 60,
+            "shap_max_rows": None,
+        }
+    elif n_rows <= 10000:
+        return {
+            "regime": "MEDIUM (1k-10k) - 5x2 Repeated CV",
+            "cv_mode": "repeated_kfold",
+            "n_outer_splits": 5,
+            "n_outer_repeats": 2,
+            "n_jobs": -1,
+            "dtype": np.float32,
+            "hgb_grid": {"max_depth": [3, 5], "learning_rate": [0.05, 0.1], "min_samples_leaf": [20], "l2_regularization": [1.0], "max_iter": [100]},
+            "use_svm": False,
+            "use_ebm": True,
+            "use_tabicl": has_gpu,
+            "shap_bg": 50,
+            "shap_max_rows": 250,
+        }
+    elif n_rows <= 100000:
+        return {
+            "regime": "LARGE (10k-100k) - 5-Fold CV + float32",
+            "cv_mode": "repeated_kfold",
+            "n_outer_splits": 5,
+            "n_outer_repeats": 1,
+            "n_jobs": -1,
+            "dtype": np.float32,
+            "hgb_grid": {"max_depth": [4, 6], "learning_rate": [0.05, 0.1], "min_samples_leaf": [30], "l2_regularization": [1.0], "max_iter": [150]},
+            "use_svm": False,
+            "use_ebm": n_rows <= 50000,
+            "use_tabicl": has_gpu,
+            "shap_bg": 50,
+            "shap_max_rows": 250,
+        }
+    else:
+        return {
+            "regime": "VERY LARGE (>100k) - 80/20 Holdout + float32",
+            "cv_mode": "holdout",
+            "n_outer_splits": 1,
+            "n_outer_repeats": 1,
+            "n_jobs": -1,
+            "dtype": np.float32,
+            "hgb_grid": {"max_depth": [5, 7], "learning_rate": [0.05, 0.1], "min_samples_leaf": [50], "l2_regularization": [1.0], "max_iter": [200]},
+            "use_svm": False,
+            "use_ebm": False,
+            "use_tabicl": False,
+            "shap_bg": 50,
+            "shap_max_rows": 250,
+        }
+
+
+# =====================================================================
+# 2. SEGMENTED PDF REPORT BUILDER (Landscape A4)
+# =====================================================================
+class JournalPDFReport(FPDF):
+    def __init__(self, report_title):
+        super().__init__(orientation="L", unit="mm", format="A4")
+        self.report_title = self._clean(report_title)
+        self.set_auto_page_break(auto=True, margin=14)
+        self.set_margins(12, 14, 12)
+        self.is_cover = True
+
+    @staticmethod
+    def _clean(text):
+        s = str(text)
+        for k, v in {"—": "-", "–": "-", "→": "->", "≥": ">=", "≤": "<=", "Δ": "Delta ", "∞": "inf", "×": "x", "’": "'", "“": '"', "”": '"'}.items():
+            s = s.replace(k, v)
+        return s.encode("latin-1", "replace").decode("latin-1")
+
+    def header(self):
+        if self.is_cover:
+            return
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(110, 110, 110)
+        self.cell(0, 6, f"{self.report_title}  |  Leakage-Aware Clinical Benchmark Report", align="R")
+        self.ln(7)
+
+    def footer(self):
+        if self.is_cover:
+            return
+        self.set_y(-11)
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(120, 120, 120)
+        self.cell(0, 6, f"Page {self.page_no()}", align="C")
+
+    def add_cover_page(self, cfg, profile, n_rows, class_counts, libs_status):
+        self.is_cover = True
+        self.add_page()
+        self.set_fill_color(24, 54, 92)
+        self.rect(0, 0, 297, 42, "F")
+        self.set_y(12)
+        self.set_font("Helvetica", "B", 22)
+        self.set_text_color(255, 255, 255)
+        self.cell(0, 10, self._clean("LS-SN Model - Clinical Benchmark Report"), align="C", ln=1)
+        self.set_font("Helvetica", "", 11)
+        self.set_text_color(210, 225, 245)
+        self.cell(0, 8, self._clean(f"Dataset: {cfg['name']}  |  Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}"), align="C", ln=1)
+
+        self.set_y(55)
+        self.set_x(12)
+        self.set_text_color(30, 30, 30)
+        self.set_font("Helvetica", "B", 13)
+        self.cell(273, 8, "Experimental Protocol & Auto-Scaling Regime", ln=1)
+        self.set_draw_color(24, 54, 92)
+        self.line(12, self.get_y(), 285, self.get_y())
+        self.ln(4)
+
+        t1_preview = ", ".join(cfg["tier1_biomarkers"][:10]) + ("..." if len(cfg["tier1_biomarkers"]) > 10 else "")
+        summary_items = [
+            f"Cohort Size (N): {n_rows:,} patients  |  Class Distribution: {class_counts}",
+            f"Active Scaling Regime: {profile['regime']} (dtype={profile['dtype'].__name__}, n_jobs={profile['n_jobs']})",
+            f"Clinical Operating Threshold (tau): Out-of-fold calibrated for >= {int(cfg['target_sens']*100)}% {cfg['class_names'][2]} sensitivity",
+            f"Tier-1 Features ({len(cfg['tier1_biomarkers'])}): {t1_preview}  |  Tier-2 Features: {', '.join(cfg.get('tier2_biomarkers', [])) or 'None'}",
+            f"Active Modules: {libs_status}",
+        ]
+        self.set_font("Helvetica", "", 10)
+        for item in summary_items:
+            self.set_x(12)
+            self.cell(6, 7, "-", ln=0)
+            self.multi_cell(267, 7, self._clean(item))
+            self.set_x(12)
+
+        self.ln(6)
+        self.set_x(12)
+        self.set_font("Helvetica", "B", 12)
+        self.cell(273, 8, "Report Segments Included", ln=1)
+        self.set_draw_color(24, 54, 92)
+        self.line(12, self.get_y(), 285, self.get_y())
+        self.ln(3)
+        segments = [
+            "Segment 1: Cohort, Missingness, Correlation & Stage-by-Center Audit",
+            "Segment 2: Full Cohort - Tier 1 / Track A (Metrics, No-Age Ablation, Early vs. Late Stage, FP/FN & Charts)",
+            "Segment 2B: Single-Center Confounding Audit (Primary Center Metrics, Stage Audit, FP/FN & Charts)",
+            "Segment 3: Matched Tier 1 vs. Tier 2 / Track B, Early-Stage Audit, Statistical Tests, Calibration, DCA & PPV/NPV",
+            "Segment 4: Reflex Two-Tier Triage & Leave-One-Center-Out (LOCO) Generalization",
+            "Segment 5: Explainability & XAI Faithfulness Audit (Stage-Wise SHAP, LIME & Counterfactuals)",
+        ]
+        self.set_font("Helvetica", "", 10)
+        for seg in segments:
+            self.set_x(12)
+            self.cell(6, 6.5, ">", ln=0)
+            self.cell(267, 6.5, self._clean(seg), ln=1)
+        self.is_cover = False
+
+    def add_segment_header(self, seg_label, title, subtitle=""):
+        self.add_page()
+        self.set_fill_color(24, 54, 92)
+        self.set_text_color(255, 255, 255)
+        self.set_font("Helvetica", "B", 13)
+        self.cell(0, 9, self._clean(f"  {seg_label}: {title}"), fill=True, ln=1)
+        if subtitle:
+            self.set_text_color(80, 80, 80)
+            self.set_font("Helvetica", "I", 9)
+            self.cell(0, 6, self._clean(subtitle), ln=1)
+        self.ln(2)
+        self.set_text_color(25, 25, 25)
+
+    def add_subsection(self, title):
+        if self.get_y() > 175:
+            self.add_page()
+        self.set_font("Helvetica", "B", 10.5)
+        self.set_text_color(24, 54, 92)
+        self.cell(0, 6.5, self._clean(title), ln=1)
+        self.set_text_color(25, 25, 25)
+
+    def add_callout_box(self, title, lines, fill_rgb=(245, 248, 252), border_rgb=(24, 54, 92)):
+        needed_h = 8 + len(lines) * 5.2 + 4
+        if self.get_y() + needed_h > 195:
+            self.add_page()
+        x0, y0 = self.get_x(), self.get_y()
+        self.set_fill_color(*fill_rgb)
+        self.set_draw_color(*border_rgb)
+        self.set_line_width(0.4)
+        self.rect(x0, y0, 273, needed_h, "DF")
+        self.set_xy(x0 + 3, y0 + 2)
+        self.set_font("Helvetica", "B", 9.5)
+        self.set_text_color(*border_rgb)
+        self.cell(0, 5.5, self._clean(title), ln=1)
+        self.set_font("Courier", "", 8.0)
+        self.set_text_color(30, 30, 30)
+        for line in lines:
+            self.set_x(x0 + 4)
+            self.cell(0, 5.0, self._clean(line), ln=1)
+        self.set_y(y0 + needed_h + 3)
+
+    def add_dataframe_table(self, df, title=None, max_cols_font=7.5):
+        if df is None or df.empty:
+            return
+        if title:
+            self.add_subsection(title)
+        usable_w = 273.0
+        cols = list(df.columns)
+        weights = [min(max(max(len(str(c)), df[c].astype(str).map(len).max()), 7), 34) for c in cols]
+        total_w = sum(weights)
+        col_widths = [usable_w * (w / total_w) for w in weights]
+        font_size = max_cols_font if len(cols) > 8 else 8.2
+        row_h = 6.0 if len(cols) > 8 else 6.6
+
+        def draw_header():
+            self.set_fill_color(35, 68, 108)
+            self.set_text_color(255, 255, 255)
+            self.set_font("Helvetica", "B", font_size)
+            for c, w in zip(cols, col_widths):
+                self.cell(w, row_h + 1, self._clean(c)[:30], border=1, align="C", fill=True)
+            self.ln()
+
+        draw_header()
+        self.set_font("Helvetica", "", font_size)
+        self.set_text_color(25, 25, 25)
+        for r_idx, (_, row) in enumerate(df.iterrows()):
+            if self.get_y() + row_h > 192:
+                self.add_page()
+                draw_header()
+                self.set_font("Helvetica", "", font_size)
+                self.set_text_color(25, 25, 25)
+            fill = (r_idx % 2 == 1)
+            self.set_fill_color(242, 245, 250)
+            for c_idx, (c, w) in enumerate(zip(cols, col_widths)):
+                align = "L" if c_idx == 0 else "C"
+                val = self._clean(row[c])
+                self.cell(w, row_h, val[:32] + ".." if len(val) > 34 else val, border=1, align=align, fill=fill)
+            self.ln()
+        self.ln(3)
+
+    def add_figure(self, img_path, caption="", max_h=125):
+        if not img_path or not os.path.exists(img_path):
+            return
+        with Image.open(img_path) as im:
+            w_px, h_px = im.size
+        aspect = w_px / h_px
+        avail_h = 192 - self.get_y() - (8 if caption else 2)
+        if avail_h < 58:
+            self.add_page()
+            avail_h = 192 - self.get_y() - (8 if caption else 2)
+        target_h = min(max_h, avail_h)
+        target_w = target_h * aspect
+        if target_w > 270.0:
+            target_w = 270.0
+            target_h = target_w / aspect
+        x_pos = 12 + (273.0 - target_w) / 2.0
+        self.image(img_path, x=x_pos, y=self.get_y(), w=target_w, h=target_h)
+        self.set_y(self.get_y() + target_h + 1.5)
+        if caption:
+            self.set_font("Helvetica", "I", 8.5)
+            self.set_text_color(80, 80, 80)
+            self.cell(0, 5, self._clean(caption), align="C", ln=1)
+            self.set_text_color(25, 25, 25)
+        self.ln(2)
+
+
+# =====================================================================
+# 3. STATISTICAL, CLINICAL, STAGE-AUDIT & CALIBRATION UTILITIES
+# =====================================================================
+def nadeau_bengio_ttest(scores_a, scores_b, n_train, n_test):
+    d = np.asarray(scores_a, dtype=float) - np.asarray(scores_b, dtype=float)
+    if len(d) < 2:
+        return np.nan, np.nan
+    v = np.var(d, ddof=1)
+    if v == 0:
+        return 0.0, 1.0
+    se = np.sqrt((1.0 / len(d) + n_test / n_train) * v)
+    t = np.mean(d) / se
+    return float(t), float(2 * stats.t.sf(abs(t), df=len(d) - 1))
+
+
+def holm_bonferroni(p_values):
+    p = np.asarray(p_values, dtype=float)
+    order = np.argsort(p)
+    adjusted = np.empty(len(p), dtype=float)
+    running = 0.0
+    for rank, idx in enumerate(order):
+        running = max(running, (len(p) - rank) * p[idx])
+        adjusted[idx] = min(1.0, running)
+    return adjusted
+
+
+def wilson_ci(k, n, z=1.959963984540054):
+    if n == 0:
+        return np.nan, np.nan, np.nan
+    p = k / n
+    den = 1 + z**2 / n
+    center = (p + z**2 / (2 * n)) / den
+    half = z * np.sqrt((p * (1 - p) + z**2 / (4 * n)) / n) / den
+    return p, max(0.0, center - half), min(1.0, center + half)
+
+
+def stage_masks(df, y, cfg):
+    scol = cfg.get("stage_col")
+    if not scol or scol not in df.columns:
+        return np.zeros(len(df), dtype=bool), np.zeros(len(df), dtype=bool)
+    st = df[scol].fillna("").astype(str).str.strip().str.upper().values
+    early = np.isin(st, cfg.get("early_stages", [])) & (y == 2)
+    late = np.isin(st, cfg.get("late_stages", [])) & (y == 2)
+    return early, late
+
+
+def expected_calibration_error(y_bin, probs, n_bins=10):
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for i in range(n_bins):
+        mask = (probs >= bins[i]) & (probs < bins[i + 1] if i < n_bins - 1 else probs <= bins[i + 1])
+        if mask.any():
+            ece += mask.mean() * abs(y_bin[mask].mean() - probs[mask].mean())
+    return float(ece)
+
+
+def spec_at_target_sens(y_bin, probs, target_sens=0.95):
+    fpr, tpr, _ = roc_curve(y_bin, probs)
+    valid = np.where(tpr >= target_sens)[0]
+    return float(1.0 - fpr[valid[0]]) if len(valid) > 0 else 0.0
+
+
+def compute_fp_fn_metrics(y_bin, pred_bin):
+    tn, fp, fn, tp = confusion_matrix(y_bin, pred_bin, labels=[0, 1]).ravel()
+    sens = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    spec = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+    fnr = fn / (fn + tp) if (fn + tp) > 0 else 0.0
+    fp_fn_ratio = (fp / fn) if fn > 0 else np.inf
+    lr_pos = sens / (1.0 - spec) if spec < 1.0 else np.inf
+    lr_neg = (1.0 - sens) / spec if spec > 0.0 else np.inf
+    return {
+        "tp": int(tp), "fp": int(fp), "tn": int(tn), "fn": int(fn),
+        "sens": sens, "spec": spec, "fpr": fpr, "fnr": fnr,
+        "fp_fn_ratio": fp_fn_ratio, "lr_pos": lr_pos, "lr_neg": lr_neg,
+        "youden_j": sens + spec - 1.0,
+    }
+
+
+def format_fp_fn_lines(res_dict):
+    lines = [f"{'Model':32s} | {'TP':>6s} {'FP':>6s} {'TN':>6s} {'FN':>6s} | {'FPR(%)':>7s} {'FNR(%)':>7s} | {'FP:FN Ratio':>11s}"]
+    lines.append("-" * 96)
+    for name, info in res_dict.items():
+        oe = info["oof_err"]
+        r_str = f"{oe['fp_fn_ratio']:.2f}:1" if np.isfinite(oe["fp_fn_ratio"]) else "inf (0 FN)"
+        lines.append(
+            f"{name[:32]:32s} | {oe['tp']:6d} {oe['fp']:6d} {oe['tn']:6d} {oe['fn']:6d} | "
+            f"{oe['fpr']*100:6.2f}% {oe['fnr']*100:6.2f}% | {r_str:>11s}"
+        )
+    return lines
+
+
+def summarize_results_split_df(res_dict):
+    disc_rows, clin_rows = [], []
+    for name, info in res_dict.items():
+        fm, oe = info["folds"], info["oof_err"]
+        std_t = f"+/-{np.std(fm['acc_tau'], ddof=1)*100:.1f}" if len(fm["acc_tau"]) > 1 else ""
+        std_a = f"+/-{np.std(fm['acc_arg'], ddof=1)*100:.1f}" if len(fm["acc_arg"]) > 1 else ""
+        disc_rows.append({
+            "Model": name,
+            "Acc@tau%": f"{np.mean(fm['acc_tau'])*100:.1f}{std_t}",
+            "Acc@arg%": f"{np.mean(fm['acc_arg'])*100:.1f}{std_a}",
+            "Macro-F1": f"{np.mean(fm['macro_f1']):.3f}",
+            "MCC": f"{np.mean(fm['mcc']):.3f}",
+            "QWK": f"{np.mean(fm['qwk']):.3f}",
+            "ROC-AUC": f"{np.mean(fm['roc_auc']):.3f}",
+            "PR-AUC": f"{np.mean(fm['pr_auc']):.3f}",
+        })
+        clin_rows.append({
+            "Model": name,
+            "Sens": f"{np.mean(fm['pdac_sens']):.3f}",
+            "Spec": f"{np.mean(fm['pdac_spec']):.3f}",
+            "FPR": f"{np.mean(fm['fpr']):.3f}",
+            "FNR": f"{np.mean(fm['fnr']):.3f}",
+            "FP/FN": f"{oe['fp']}/{oe['fn']} ({oe['fp_fn_ratio']:.1f}:1)" if np.isfinite(oe['fp_fn_ratio']) else f"{oe['fp']}/0",
+            "LR+": f"{np.nanmedian(fm['lr_pos']):.2f}",
+            "LR-": f"{np.nanmedian(fm['lr_neg']):.3f}",
+            "Brier": f"{np.mean(fm['brier']):.3f}",
+            "ECE": f"{np.mean(fm['ece']):.3f}",
+        })
+    return pd.DataFrame(disc_rows), pd.DataFrame(clin_rows)
+
+
+def summarize_stage_audit_df(res_dict):
+    rows = []
+    for name, info in res_dict.items():
+        if not info.get("early") and not info.get("late"):
+            continue
+        fm = info["folds"]
+        em = info["early"]["mean_call"] if info["early"] else (np.nan, np.nan, np.nan, 0, 0)
+        ev = info["early"]["maj_vote"] if info["early"] else (np.nan, np.nan, np.nan, 0, 0)
+        lm = info["late"]["mean_call"] if info["late"] else (np.nan, np.nan, np.nan, 0, 0)
+        lv = info["late"]["maj_vote"] if info["late"] else (np.nan, np.nan, np.nan, 0, 0)
+        rows.append({
+            "Model": name,
+            "Early Fold-Mean": f"{np.mean(fm['early_fold_sens'])*100:.1f}%" if fm["early_fold_sens"] else "N/A",
+            "Early Mean-Prob (95% CI)": f"{em[0]*100:.1f}% ({em[1]*100:.1f}-{em[2]*100:.1f}%) [{em[3]}/{em[4]}]" if em[4] else "N/A",
+            "Early Maj-Vote (95% CI)": f"{ev[0]*100:.1f}% ({ev[1]*100:.1f}-{ev[2]*100:.1f}%) [{ev[3]}/{ev[4]}]" if ev[4] else "N/A",
+            "Late Fold-Mean": f"{np.mean(fm['late_fold_sens'])*100:.1f}%" if fm["late_fold_sens"] else "N/A",
+            "Late Maj-Vote (95% CI)": f"{lv[0]*100:.1f}% ({lv[1]*100:.1f}-{lv[2]*100:.1f}%) [{lv[3]}/{lv[4]}]" if lv[4] else "N/A",
+        })
+    return pd.DataFrame(rows)
+
+
+def ppv_npv_at_prevalence(sens, spec, prev):
+    tp, fp = sens * prev, (1.0 - spec) * (1.0 - prev)
+    tn, fn = spec * (1.0 - prev), (1.0 - sens) * prev
+    return (tp / (tp + fp) if (tp + fp) > 0 else np.nan), (tn / (tn + fn) if (tn + fn) > 0 else np.nan)
+
+
+def save_and_show(fig, filename):
+    path = os.path.join("figures", filename)
+    fig.savefig(path, dpi=300, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+    return path
+
+
+# =====================================================================
+# 4. GENERIC FEATURE ENGINEERING (Size-Aware dtype)
+# =====================================================================
+def build_features(df, cfg, profile, include_age=True, include_tier2=False, add_pairwise_ratios=True):
+    out = pd.DataFrame(index=df.index)
+    if cfg.get("sex_col") and cfg["sex_col"] in df.columns:
+        out["sex_bin"] = df[cfg["sex_col"]].astype(str).str.upper().str.startswith("M").astype(profile["dtype"])
+    if include_age and cfg.get("age_col") and cfg["age_col"] in df.columns:
+        out["age"] = df[cfg["age_col"]].astype(profile["dtype"])
+
+    ref_col = cfg.get("norm_ref_col")
+    has_ref = bool(ref_col and ref_col in df.columns)
+    if has_ref:
+        cr = df[ref_col].astype(float).clip(lower=1e-6)
+        out[f"log_{ref_col}"] = np.log1p(cr).astype(profile["dtype"])
+
+    t1_cols = [c for c in cfg["tier1_biomarkers"] if c in df.columns]
+    for prot in t1_cols:
+        vals = df[prot].astype(float).clip(lower=0.0)
+        out[f"log_raw_{prot}"] = np.log1p(vals).astype(profile["dtype"])
+        if has_ref:
+            ratio = vals / cr
+            out[f"log_norm_{prot}"] = np.log1p(ratio).astype(profile["dtype"])
+            if include_age and "age" in out.columns:
+                out[f"norm_{prot}_x_age"] = (np.log1p(ratio) * out["age"]).astype(profile["dtype"])
+
+    if add_pairwise_ratios and 2 <= len(t1_cols) <= 6:
+        for i in range(len(t1_cols)):
+            for j in range(i + 1, len(t1_cols)):
+                a, b = t1_cols[i], t1_cols[j]
+                out[f"log_ratio_{a}_{b}"] = (out[f"log_raw_{a}"] - out[f"log_raw_{b}"]).astype(profile["dtype"])
+
+    if include_tier2:
+        for t2 in cfg.get("tier2_biomarkers", []):
+            if t2 in df.columns:
+                out[f"log_{t2}"] = np.log1p(df[t2].astype(float).clip(lower=0.0)).astype(profile["dtype"])
+
+    return out
+
+
+# =====================================================================
+# 5. LS-SN MODEL & ADAPTIVE BASELINES (Fold-Safe Imputation + Scaling)
+# =====================================================================
+LR_GRID = {"clf__C": [0.01, 0.1, 1.0, 10.0]}
+SVM_GRID = {"clf__C": [0.1, 1.0, 10.0], "clf__gamma": ["scale", 0.1]}
+
+
+def check_counts(y, context, n_splits=3, three_class=False):
+    classes, counts = np.unique(np.asarray(y), return_counts=True)
+    expected = {0, 1, 2} if three_class else {0, 1}
+    if set(classes.tolist()) != expected or counts.min() < n_splits:
+        raise ValueError(f"{context}: insufficient class counts {dict(zip(classes, counts))}")
+
+
+def select_threshold_for_sensitivity(y_true_pos, p_pos, target_sens=0.90):
+    scores = np.sort(np.asarray(p_pos)[np.asarray(y_true_pos) == 1])
+    if len(scores) == 0:
+        return 0.5
+    idx = int(np.floor((1.0 - target_sens) * len(scores)))
+    return float(scores[min(max(idx, 0), len(scores) - 1)])
+
+
+def predict_with_threshold(probs, tau):
+    pred = np.argmax(probs[:, :2], axis=1)
+    pred[probs[:, 2] >= tau] = 2
+    return pred
+
+
+class SmallSampleBinaryStage(BaseEstimator, ClassifierMixin):
+    def __init__(self, mode="blend", seed=42, n_splits=3, profile=None, monotonic_cst=None):
+        self.mode = mode
+        self.seed = seed
+        self.n_splits = n_splits
+        self.profile = profile
+        self.monotonic_cst = monotonic_cst
+
+    def _fit_best_hgb(self, X, y, params=None):
+        cv = StratifiedKFold(n_splits=self.n_splits, shuffle=True, random_state=self.seed)
+        if params is None:
+            search = GridSearchCV(
+                HistGradientBoostingClassifier(random_state=self.seed, monotonic_cst=self.monotonic_cst),
+                self.profile["hgb_grid"], cv=cv, scoring="roc_auc", n_jobs=self.profile["n_jobs"]
+            )
+            search.fit(X, y)
+            best_est, best_params = search.best_estimator_, search.best_params_
+        else:
+            best_est = HistGradientBoostingClassifier(
+                random_state=self.seed, monotonic_cst=self.monotonic_cst, **params
+            )
+            best_params = params
+        cal = CalibratedClassifierCV(best_est, method="sigmoid", cv=cv)
+        cal.fit(X, y)
+        return cal, best_params
+
+    def _fit_best_lr(self, X, y, params=None):
+        cv = StratifiedKFold(n_splits=self.n_splits, shuffle=True, random_state=self.seed)
+        pipe = Pipeline([
+            ("imp", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            ("clf", LogisticRegression(max_iter=2000, random_state=self.seed))
+        ])
+        if params is None:
+            search = GridSearchCV(pipe, LR_GRID, cv=cv, scoring="roc_auc", n_jobs=self.profile["n_jobs"])
+            search.fit(X, y)
+            return search.best_estimator_, search.best_params_
+        best_est = pipe.set_params(**params)
+        best_est.fit(X, y)
+        return best_est, params
+
+    def fit(self, X, y, fixed_params=None):
+        check_counts(y, f"BinaryStage({self.mode})", self.n_splits)
+        self.best_params_ = {}
+        if self.mode in ("hgb", "blend"):
+            hp = fixed_params.get("hgb") if fixed_params else None
+            self.hgb_, self.best_params_["hgb"] = self._fit_best_hgb(X, y, hp)
+        if self.mode in ("lr", "blend"):
+            lp = fixed_params.get("lr") if fixed_params else None
+            self.lr_, self.best_params_["lr"] = self._fit_best_lr(X, y, lp)
+        return self
+
+    def predict_proba(self, X):
+        if self.mode == "hgb":
+            return self.hgb_.predict_proba(X)
+        if self.mode == "lr":
+            return self.lr_.predict_proba(X)
+        return 0.5 * self.hgb_.predict_proba(X) + 0.5 * self.lr_.predict_proba(X)
+
+
+def get_oof_binary_threshold(X, y, mode, seed, n_splits, profile, target_sens):
+    X, y = np.asarray(X, dtype=profile["dtype"]), np.asarray(y)
+    min_c = int(np.unique(y, return_counts=True)[1].min())
+    k_splits = min(n_splits, min_c)
+    if k_splits < 2:
+        full_m = SmallSampleBinaryStage(mode, seed, max(1, min_c), profile).fit(X, y)
+        return select_threshold_for_sensitivity(y == 1, full_m.predict_proba(X)[:, 1], target_sens)
+    cv = StratifiedKFold(n_splits=k_splits, shuffle=True, random_state=seed)
+    oof = np.full(len(y), np.nan, dtype=profile["dtype"])
+    for fold, (tr, va) in enumerate(cv.split(X, y), 1):
+        m = SmallSampleBinaryStage(mode, seed + fold, max(1, min(k_splits - 1, int(np.unique(y[tr], return_counts=True)[1].min()))), profile)
+        m.fit(X[tr], y[tr])
+        oof[va] = m.predict_proba(X[va])[:, 1]
+    return select_threshold_for_sensitivity(y == 1, oof, target_sens)
+
+
+class LSSNModel(BaseEstimator, ClassifierMixin):
+    """LS-SN Model: Two-stage calibrated clinical triage cascade with OOF threshold calibration."""
+    def __init__(self, stage_mode="blend", seed=42, target_sens=0.90, n_splits=3, profile=None, monotonic_cst=None):
+        self.stage_mode = stage_mode
+        self.seed = seed
+        self.target_sens = target_sens
+        self.n_splits = n_splits
+        self.profile = profile
+        self.monotonic_cst = monotonic_cst
+
+    def fit(self, X, y):
+        X, y = np.asarray(X, dtype=self.profile["dtype"]), np.asarray(y)
+        check_counts(y, "LS-SN Model outer fit", self.n_splits, three_class=True)
+        self.stage1_ = SmallSampleBinaryStage(self.stage_mode, self.seed, self.n_splits, self.profile, self.monotonic_cst)
+        self.stage1_.fit(X, (y > 0).astype(int))
+        dm = y > 0
+        self.stage2_ = SmallSampleBinaryStage(self.stage_mode, self.seed + 100, self.n_splits, self.profile, self.monotonic_cst)
+        self.stage2_.fit(X[dm], (y[dm] == 2).astype(int))
+
+        cv = StratifiedKFold(n_splits=self.n_splits, shuffle=True, random_state=self.seed)
+        oof = np.full(len(y), np.nan, dtype=self.profile["dtype"])
+        for fold, (tr, va) in enumerate(cv.split(X, y), 1):
+            yt = y[tr]
+            m1 = SmallSampleBinaryStage(self.stage_mode, self.seed + fold, self.n_splits, self.profile, self.monotonic_cst)
+            m1.fit(X[tr], (yt > 0).astype(int), fixed_params=self.stage1_.best_params_)
+            dtr = yt > 0
+            m2 = SmallSampleBinaryStage(self.stage_mode, self.seed + 100 + fold, self.n_splits, self.profile, self.monotonic_cst)
+            m2.fit(X[tr][dtr], (yt[dtr] == 2).astype(int), fixed_params=self.stage2_.best_params_)
+            oof[va] = m1.predict_proba(X[va])[:, 1] * m2.predict_proba(X[va])[:, 1]
+
+        self.tau_ = select_threshold_for_sensitivity(y == 2, oof, self.target_sens)
+        return self
+
+    def predict_proba(self, X):
+        X = np.asarray(X, dtype=self.profile["dtype"])
+        p1 = self.stage1_.predict_proba(X)[:, 1]
+        p2 = self.stage2_.predict_proba(X)[:, 1]
+        return np.column_stack([1.0 - p1, p1 * (1.0 - p2), p1 * p2])
+
+    def predict(self, X):
+        return predict_with_threshold(self.predict_proba(X), self.tau_)
+
+
+class TunedFlatBaseline(BaseEstimator, ClassifierMixin):
+    def __init__(self, kind="lr", seed=42, target_sens=0.90, n_splits=3, profile=None):
+        self.kind = kind
+        self.seed = seed
+        self.target_sens = target_sens
+        self.n_splits = n_splits
+        self.profile = profile
+
+    def _build_base(self, seed):
+        cv = StratifiedKFold(n_splits=self.n_splits, shuffle=True, random_state=seed)
+        nj = self.profile["n_jobs"]
+        if self.kind == "lr":
+            pipe = Pipeline([
+                ("imp", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+                ("clf", LogisticRegression(max_iter=2000, random_state=seed))
+            ])
+            return GridSearchCV(pipe, LR_GRID, cv=cv, scoring="f1_macro", n_jobs=nj)
+        if self.kind == "hgb":
+            return GridSearchCV(HistGradientBoostingClassifier(random_state=seed), self.profile["hgb_grid"], cv=cv, scoring="f1_macro", n_jobs=nj)
+        if self.kind == "svm":
+            pipe = Pipeline([
+                ("imp", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+                ("clf", SVC(probability=True, random_state=seed))
+            ])
+            return GridSearchCV(pipe, SVM_GRID, cv=cv, scoring="f1_macro", n_jobs=nj)
+        if self.kind == "catboost" and HAS_CATBOOST:
+            return CatBoostClassifier(iterations=200, depth=4, learning_rate=0.05, random_seed=seed, verbose=0)
+        if self.kind == "ebm" and HAS_EBM:
+            return Pipeline([("imp", SimpleImputer(strategy="median")), ("clf", ExplainableBoostingClassifier(random_state=seed, max_bins=64, interactions=3))])
+        if self.kind == "tabicl" and HAS_TABICL:
+            return Pipeline([("imp", SimpleImputer(strategy="median")), ("clf", TabICLClassifier(random_state=seed))])
+        raise ValueError(f"Unsupported baseline: {self.kind}")
+
+    def fit(self, X, y):
+        X, y = np.asarray(X, dtype=self.profile["dtype"]), np.asarray(y)
+        check_counts(y, f"Flat({self.kind})", self.n_splits, three_class=True)
+        est = self._build_base(self.seed)
+        est.fit(X, y)
+        self.model_ = est.best_estimator_ if isinstance(est, GridSearchCV) else est
+
+        cv = StratifiedKFold(n_splits=self.n_splits, shuffle=True, random_state=self.seed)
+        oof = np.full(len(y), np.nan, dtype=self.profile["dtype"])
+        for fold, (tr, va) in enumerate(cv.split(X, y), 1):
+            fold_est = clone(self.model_)
+            fold_est.fit(X[tr], y[tr])
+            oof[va] = fold_est.predict_proba(X[va])[:, 2]
+        self.tau_ = select_threshold_for_sensitivity(y == 2, oof, self.target_sens)
+        return self
+
+    def predict_proba(self, X):
+        return self.model_.predict_proba(np.asarray(X, dtype=self.profile["dtype"]))
+
+    def predict(self, X):
+        return predict_with_threshold(self.predict_proba(X), self.tau_)
+
+
+# =====================================================================
+# 6. EVALUATION ENGINE (Includes Early vs. Late Stage Audit & oof_tau)
+# =====================================================================
+def make_strata(df, cfg, min_count=5):
+    y_str = df[cfg["target_col"]].astype(str)
+    ccol = cfg.get("center_col")
+    if not ccol or ccol not in df.columns or df[ccol].nunique() <= 1:
+        return y_str
+    origin = df[ccol].astype(str).copy()
+    strata = y_str + "_" + origin
+    if strata.value_counts().min() < min_count:
+        vc = origin.value_counts()
+        if len(vc) >= 2:
+            rarest = vc.index[-2:].tolist()
+            origin = origin.replace({rarest[0]: "MERGED", rarest[1]: "MERGED"})
+            strata = y_str + "_" + origin
+    if strata.value_counts().min() < min_count:
+        strata = y_str
+    return strata
+
+
+def evaluate_models(df, X_dict, models, cfg, profile):
+    y = df[cfg["target_col"]].map(cfg["target_map"]).values
+    early_mask, late_mask = stage_masks(df, y, cfg)
+    if profile["cv_mode"] == "holdout":
+        splitter = StratifiedShuffleSplit(n_splits=1, test_size=0.20, random_state=cfg["seed"])
+        splits = list(splitter.split(df, make_strata(df, cfg, min_count=2)))
+    else:
+        splitter = RepeatedStratifiedKFold(
+            n_splits=profile["n_outer_splits"], n_repeats=profile["n_outer_repeats"], random_state=cfg["seed"]
+        )
+        splits = list(splitter.split(df, make_strata(df, cfg, min_count=profile["n_outer_splits"])))
+
+    maj_thresh = max(1, int(np.ceil(profile["n_outer_repeats"] / 2)))
+    results = {}
+
+    for name, (fkey, model_fn) in models.items():
+        print(f"Running {name} ({len(splits)} split(s))...", flush=True)
+        X = X_dict[fkey].values
+        keys = [
+            "acc_tau", "macro_f1", "acc_arg", "f1_arg", "bal_acc", "mcc", "qwk",
+            "pdac_sens", "pdac_spec", "fpr", "fnr", "fp_fn_ratio",
+            "lr_pos", "lr_neg", "youden_j", "spec_at_95",
+            "roc_auc", "pr_auc", "brier", "logloss", "ece",
+            "early_fold_sens", "late_fold_sens",
+        ]
+        fm = {k: [] for k in keys}
+        all_y, all_probs = [], []
+        prob_sum = np.zeros((len(df), 3), dtype=profile["dtype"])
+        tau_sum = np.zeros(len(df), dtype=profile["dtype"])
+        vote_sum = np.zeros(len(df), dtype=int)
+        rep_cnt = np.zeros(len(df), dtype=int)
+
+        for idx, (tr, va) in enumerate(splits):
+            print(f"  {name} - split {idx+1}/{len(splits)}", end="\r", flush=True)
+            clf = model_fn(cfg["seed"] + idx)
+            clf.fit(X[tr], y[tr])
+            probs = np.clip(clf.predict_proba(X[va]), 1e-7, 1 - 1e-7).astype(profile["dtype"])
+            probs = probs / probs.sum(axis=1, keepdims=True)
+            p_tau = predict_with_threshold(probs, clf.tau_)
+            p_arg = np.argmax(probs, axis=1)
+            yv = y[va]
+            y_bin = (yv == 2).astype(int)
+            err = compute_fp_fn_metrics(y_bin, (p_tau == 2).astype(int))
+
+            fm["acc_tau"].append(accuracy_score(yv, p_tau))
+            fm["macro_f1"].append(f1_score(yv, p_tau, average="macro"))
+            fm["acc_arg"].append(accuracy_score(yv, p_arg))
+            fm["f1_arg"].append(f1_score(yv, p_arg, average="macro"))
+            fm["bal_acc"].append(balanced_accuracy_score(yv, p_tau))
+            fm["mcc"].append(matthews_corrcoef(yv, p_tau))
+            fm["qwk"].append(cohen_kappa_score(yv, p_tau, weights="quadratic"))
+            fm["pdac_sens"].append(err["sens"])
+            fm["pdac_spec"].append(err["spec"])
+            fm["fpr"].append(err["fpr"])
+            fm["fnr"].append(err["fnr"])
+            fm["fp_fn_ratio"].append(err["fp_fn_ratio"])
+            fm["lr_pos"].append(err["lr_pos"])
+            fm["lr_neg"].append(err["lr_neg"])
+            fm["youden_j"].append(err["youden_j"])
+            fm["spec_at_95"].append(spec_at_target_sens(y_bin, probs[:, 2], 0.95))
+            fm["roc_auc"].append(roc_auc_score(y_bin, probs[:, 2]))
+            fm["pr_auc"].append(average_precision_score(y_bin, probs[:, 2]))
+            onehot = np.eye(3)[yv]
+            fm["brier"].append(np.mean(np.sum((probs - onehot) ** 2, axis=1)))
+            fm["logloss"].append(log_loss(yv, probs, labels=[0, 1, 2]))
+            fm["ece"].append(expected_calibration_error(y_bin, probs[:, 2]))
+
+            if early_mask[va].any():
+                fm["early_fold_sens"].append(np.mean(p_tau[early_mask[va]] == 2))
+            if late_mask[va].any():
+                fm["late_fold_sens"].append(np.mean(p_tau[late_mask[va]] == 2))
+
+            all_y.append(yv)
+            all_probs.append(probs)
+            prob_sum[va] += probs
+            tau_sum[va] += clf.tau_
+            vote_sum[va] += (p_tau == 2).astype(int)
+            rep_cnt[va] += 1
+
+        print(f"  {name} - done ({len(splits)}/{len(splits)})      ", flush=True)
+        eval_mask = rep_cnt > 0
+        oof_probs = prob_sum[eval_mask] / rep_cnt[eval_mask, None]
+        oof_tau = tau_sum[eval_mask] / rep_cnt[eval_mask]
+        y_eval = y[eval_mask]
+        oof_preds_tau = predict_with_threshold(oof_probs, oof_tau)
+        oof_preds_arg = np.argmax(oof_probs, axis=1)
+        oof_err = compute_fp_fn_metrics((y_eval == 2).astype(int), (oof_preds_tau == 2).astype(int))
+
+        def summarize_subset(mask):
+            ids = np.flatnonzero(mask & eval_mask)
+            if len(ids) == 0:
+                return None
+            mp = prob_sum[ids, 2] / rep_cnt[ids]
+            mt = tau_sum[ids] / rep_cnt[ids]
+            k_mean = int((mp >= mt).sum())
+            k_maj = int((vote_sum[ids] >= maj_thresh).sum())
+            n = len(ids)
+            return {
+                "mean_call": (*wilson_ci(k_mean, n), k_mean, n),
+                "maj_vote": (*wilson_ci(k_maj, n), k_maj, n),
+            }
+
+        results[name] = {
+            "folds": fm, "y_true": y_eval, "oof_probs": oof_probs, "oof_tau": oof_tau,
+            "oof_preds_tau": oof_preds_tau, "oof_preds_arg": oof_preds_arg,
+            "oof_err": oof_err, "early": summarize_subset(early_mask),
+            "late": summarize_subset(late_mask),
+            "pooled_y": np.concatenate(all_y), "pooled_probs": np.vstack(all_probs),
+            "n_train": len(splits[0][0]), "n_test": len(splits[0][1]),
+            "n_splits": len(splits),
+        }
+    return results
+
+
+# =====================================================================
+# 7. SEGMENT PLOTTING & ANALYSIS FUNCTIONS
+# =====================================================================
+def plot_segment1_cohort_audit(df, cfg):
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+    cols_check = [c for c in cfg["tier1_biomarkers"][:12] + cfg["tier2_biomarkers"] + [cfg.get("norm_ref_col"), cfg.get("age_col"), cfg.get("stage_col")] if c and c in df.columns]
+    if cfg.get("center_col") and cfg["center_col"] in df.columns:
+        miss_mat = df.groupby(cfg["center_col"])[cols_check].apply(lambda g: g.isna().mean() * 100)
+        sns.heatmap(miss_mat, annot=True, fmt=".1f", cmap="YlOrRd", ax=axes[0], cbar_kws={"label": "% Missing"})
+        axes[0].set_title("1A. Missingness (%) by Clinical Center")
+    else:
+        sub_df = df[cols_check].sample(min(2000, len(df)), random_state=cfg["seed"])
+        sns.heatmap(sub_df.isna(), cbar=False, cmap="viridis", ax=axes[0])
+        axes[0].set_title("1A. Feature Missingness Map")
+
+    num_cols = [c for c in cfg["tier1_biomarkers"][:10] + cfg["tier2_biomarkers"] + [cfg.get("norm_ref_col"), cfg.get("age_col")] if c and c in df.columns]
+    corr_df = df[num_cols].sample(min(20000, len(df)), random_state=cfg["seed"])
+    sns.heatmap(corr_df.corr(method="spearman"), annot=len(num_cols) <= 10, fmt=".2f", cmap="coolwarm", center=0, vmin=-1, vmax=1, ax=axes[1])
+    axes[1].set_title("1B. Spearman Biomarker Correlation")
+
+    mapped = df[cfg["target_col"]].map(cfg["target_map"]).map(dict(enumerate(cfg["class_names"])))
+    if cfg.get("center_col") and cfg["center_col"] in df.columns:
+        pd.crosstab(df[cfg["center_col"]], mapped).plot(kind="bar", stacked=True, ax=axes[2], colormap="Set2")
+        axes[2].set_title("1C. Class Distribution by Center")
+        axes[2].set_ylabel("Patient Count")
+        axes[2].tick_params(axis="x", rotation=0)
+    else:
+        mapped.value_counts().plot(kind="bar", ax=axes[2], color="steelblue")
+        axes[2].set_title("1C. Class Distribution")
+
+    plt.tight_layout()
+    return save_and_show(fig, "fig1_cohort_audit_heatmaps.png")
+
+
+def plot_segment_discrimination_and_errors(res_dict, title_prefix, fname_prefix, class_names):
+    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+    for name, info in res_dict.items():
+        y_bin = (info["pooled_y"] == 2).astype(int)
+        fpr, tpr, _ = roc_curve(y_bin, info["pooled_probs"][:, 2])
+        axes[0, 0].plot(fpr, tpr, lw=2, label=f"{name} (AUC={np.mean(info['folds']['roc_auc']):.3f})")
+    axes[0, 0].plot([0, 1], [0, 1], "k--", lw=1)
+    axes[0, 0].set_title(f"{title_prefix} - ROC Curves ({class_names[2]} vs Rest)")
+    axes[0, 0].set_xlabel("False Positive Rate")
+    axes[0, 0].set_ylabel("True Positive Rate")
+    axes[0, 0].legend(fontsize=7.5, loc="lower right")
+
+    for name, info in res_dict.items():
+        y_bin = (info["pooled_y"] == 2).astype(int)
+        prec, rec, _ = precision_recall_curve(y_bin, info["pooled_probs"][:, 2])
+        axes[0, 1].plot(rec, prec, lw=2, label=f"{name} (PR={np.mean(info['folds']['pr_auc']):.3f})")
+    axes[0, 1].set_title(f"{title_prefix} - Precision-Recall Curves")
+    axes[0, 1].set_xlabel("Recall (Sensitivity)")
+    axes[0, 1].set_ylabel("Precision (PPV)")
+    axes[0, 1].legend(fontsize=7.5, loc="lower left")
+
+    names = list(res_dict.keys())
+    fprs = [np.mean(res_dict[n]["folds"]["fpr"]) * 100 for n in names]
+    fnrs = [np.mean(res_dict[n]["folds"]["fnr"]) * 100 for n in names]
+    x = np.arange(len(names))
+    w = 0.35
+    axes[1, 0].bar(x - w/2, fprs, w, label="FPR (%)", color="#e74c3c", alpha=0.85)
+    axes[1, 0].bar(x + w/2, fnrs, w, label="FNR (%)", color="#3498db", alpha=0.85)
+    for idx, n in enumerate(names):
+        oe = res_dict[n]["oof_err"]
+        r_txt = f"{oe['fp_fn_ratio']:.1f}:1" if np.isfinite(oe["fp_fn_ratio"]) else "inf"
+        axes[1, 0].text(x[idx], max(fprs[idx], fnrs[idx]) + 1.5, f"FP:FN\n{r_txt}", ha="center", fontsize=7.5, fontweight="bold")
+    axes[1, 0].set_xticks(x)
+    axes[1, 0].set_xticklabels(names, rotation=18, ha="right", fontsize=7.5)
+    axes[1, 0].set_ylabel("Rate (%)")
+    axes[1, 0].set_title(f"{title_prefix} - FPR vs. FNR & FP:FN Ratio (@tau)")
+    axes[1, 0].legend()
+
+    fold_df = pd.DataFrame({n: res_dict[n]["folds"]["macro_f1"] for n in names})
+    if len(fold_df) > 1:
+        sns.boxplot(data=fold_df, ax=axes[1, 1], palette="Set2", width=0.5)
+        sns.stripplot(data=fold_df, ax=axes[1, 1], color="black", size=3, alpha=0.45)
+        axes[1, 1].set_title(f"{title_prefix} - Fold Macro-F1 Distribution")
+    else:
+        fold_df.iloc[0].plot(kind="bar", ax=axes[1, 1], color="steelblue")
+        axes[1, 1].set_title(f"{title_prefix} - Holdout Macro-F1")
+    axes[1, 1].set_ylabel("Macro-F1 (@tau)")
+    axes[1, 1].tick_params(axis="x", rotation=18, labelsize=7.5)
+
+    plt.tight_layout()
+    p1 = save_and_show(fig, f"{fname_prefix}_discrimination_errors.png")
+
+    lssn_keys = [k for k in names if "LS-SN" in k and "No-Age" not in k]
+    target_key = lssn_keys[-1] if lssn_keys else names[0]
+    info = res_dict[target_key]
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.3))
+    for ax, preds, lbl in [
+        (axes[0], info["oof_preds_tau"], f"{target_key} - @tau (Sens>=90%)"),
+        (axes[1], info["oof_preds_arg"], f"{target_key} - @argmax (Standard)")
+    ]:
+        cm = confusion_matrix(info["y_true"], preds, labels=[0, 1, 2])
+        cm_norm = cm / cm.sum(axis=1, keepdims=True)
+        annot = np.array([[f"{cm[i,j]}\n({cm_norm[i,j]*100:.1f}%)" for j in range(3)] for i in range(3)])
+        sns.heatmap(cm_norm, annot=annot, fmt="", cmap="Blues", vmin=0, vmax=1,
+                    xticklabels=class_names, yticklabels=class_names, ax=ax)
+        ax.set_xlabel("Predicted")
+        ax.set_ylabel("True")
+        ax.set_title(lbl)
+    plt.tight_layout()
+    p2 = save_and_show(fig, f"{fname_prefix}_confusion_heatmaps.png")
+    return p1, p2
+
+
+def plot_segment3_clinical_utility(models_to_plot):
+    fig, axes = plt.subplots(1, 3, figsize=(18, 4.8))
+    for label, info in models_to_plot:
+        y_bin = (info["pooled_y"] == 2).astype(int)
+        frac_pos, mean_pred = calibration_curve(y_bin, info["pooled_probs"][:, 2], n_bins=8, strategy="quantile")
+        axes[0].plot(mean_pred, frac_pos, marker="o", lw=2, label=f"{label} (ECE={np.mean(info['folds']['ece']):.3f})")
+    axes[0].plot([0, 1], [0, 1], "k--", lw=1, label="Perfect")
+    axes[0].set_title("3A. Calibration Reliability Curve")
+    axes[0].set_xlabel("Mean Predicted Probability")
+    axes[0].set_ylabel("Observed Fraction Positive")
+    axes[0].legend(fontsize=7.5)
+
+    thresholds = np.linspace(0.02, 0.70, 60)
+    y_ref = (models_to_plot[0][1]["pooled_y"] == 2).astype(int)
+    prev_ref = y_ref.mean()
+    axes[1].plot(thresholds, prev_ref - (1 - prev_ref) * (thresholds / (1 - thresholds)), "k:", lw=1.5, label="Screen All")
+    axes[1].axhline(0, color="gray", linestyle="--", lw=1, label="Screen None")
+    for label, info in models_to_plot:
+        y_bin = (info["pooled_y"] == 2).astype(int)
+        p_pos = info["pooled_probs"][:, 2]
+        n = len(y_bin)
+        nbs = [(((p_pos >= pt) & (y_bin == 1)).sum() / n) - (((p_pos >= pt) & (y_bin == 0)).sum() / n) * (pt / (1.0 - pt)) for pt in thresholds]
+        axes[1].plot(thresholds, nbs, lw=2, label=label)
+    axes[1].set_ylim(-0.05, prev_ref + 0.05)
+    axes[1].set_title("3B. Decision Curve Analysis (Net Benefit)")
+    axes[1].set_xlabel("Threshold Probability (pt)")
+    axes[1].set_ylabel("Net Clinical Benefit")
+    axes[1].legend(fontsize=7.5)
+
+    prev_grid = np.linspace(0.005, 0.35, 100)
+    for label, info in models_to_plot:
+        sens, spec = np.mean(info["folds"]["pdac_sens"]), np.mean(info["folds"]["pdac_spec"])
+        axes[2].plot(prev_grid * 100, [ppv_npv_at_prevalence(sens, spec, p)[0] * 100 for p in prev_grid], lw=2, label=f"{label} PPV")
+    axes[2].set_title("3C. Prevalence-Adjusted PPV Curve (@tau)")
+    axes[2].set_xlabel("Population Disease Prevalence (%)")
+    axes[2].set_ylabel("Positive Predictive Value (%)")
+    axes[2].legend(fontsize=7.5)
+
+    plt.tight_layout()
+    return save_and_show(fig, "fig3_clinical_utility_dca_calibration.png")
+
+
+def run_reflex_triage_analysis(res_t1, res_t2):
+    """Uses fold-averaged out-of-fold thresholds (oof_tau) directly from evaluate_models."""
+    y_bin = (res_t1["y_true"] == 2).astype(int)
+    p1, p2 = res_t1["oof_probs"][:, 2], res_t2["oof_probs"][:, 2]
+    tau1_arr, tau2_arr = res_t1["oof_tau"], res_t2["oof_tau"]
+    med_tau1 = float(np.median(tau1_arr))
+
+    records = []
+    for hw in np.linspace(0.0, 0.45, 19):
+        low, high = max(0.0, med_tau1 - hw), min(1.0, med_tau1 + hw)
+        esc = (p1 >= low) & (p1 <= high)
+        pred = np.where(esc, (p2 >= tau2_arr).astype(int), (p1 >= tau1_arr).astype(int))
+        err = compute_fp_fn_metrics(y_bin, pred)
+        records.append({
+            "Band": f"[{low:.2f},{high:.2f}]",
+            "Escalated%": round(esc.mean() * 100, 1),
+            "Saved_T2%": round((1 - esc.mean()) * 100, 1),
+            "Sens%": round(err["sens"] * 100, 1),
+            "Spec%": round(err["spec"] * 100, 1),
+            "FPR%": round(err["fpr"] * 100, 1),
+            "FNR%": round(err["fnr"] * 100, 1),
+            "FP/FN": f"{err['fp']}/{err['fn']} ({err['fp_fn_ratio']:.1f}:1)" if np.isfinite(err["fp_fn_ratio"]) else f"{err['fp']}/0",
+        })
+    rdf = pd.DataFrame(records)
+    fig, ax = plt.subplots(figsize=(9, 4.2))
+    ax.plot(rdf["Saved_T2%"], rdf["Spec%"], "o-", color="#2ecc71", lw=2, label="PDAC Specificity (%)")
+    ax.plot(rdf["Saved_T2%"], rdf["Sens%"], "s--", color="#3498db", lw=2, label="PDAC Sensitivity (%)")
+    ax.plot(rdf["Saved_T2%"], rdf["FPR%"], "^:", color="#e74c3c", lw=1.8, label="False Positive Rate (%)")
+    ax.set_xlabel("Tier-2 Blood Tests Saved (%)")
+    ax.set_ylabel("Rate (%)")
+    ax.set_title("LS-SN Reflex Triage (OOF tau): Tier-2 Blood Tests Saved vs. Performance & FPR")
+    ax.legend(loc="center left")
+    plt.tight_layout()
+    return rdf.iloc[::3].reset_index(drop=True), save_and_show(fig, "fig4_reflex_triage_tradeoff.png")
+
+
+def run_loco_with_chart(df, cfg, profile):
+    """Leakage-free LOCO using inner OOF thresholds on each training-center partition."""
+    ccol = cfg.get("center_col")
+    if not ccol or ccol not in df.columns or not cfg.get("loco_centers"):
+        return None, None
+    disease_df = df[df[cfg["target_col"]].map(cfg["target_map"]).isin([1, 2])].copy()
+    X_all = build_features(disease_df, cfg, profile, include_age=True, include_tier2=False).values
+    y_all = (disease_df[cfg["target_col"]].map(cfg["target_map"]) == 2).astype(int).values
+    origins = disease_df[ccol].astype(str).values
+
+    rows = []
+    for center in cfg["loco_centers"]:
+        te = origins == center
+        tr = ~te
+        if te.sum() < 5 or len(np.unique(y_all[te])) < 2:
+            continue
+        m_blend = SmallSampleBinaryStage("blend", cfg["seed"], cfg["n_inner_splits"], profile).fit(X_all[tr], y_all[tr])
+        m_hgb = SmallSampleBinaryStage("hgb", cfg["seed"], cfg["n_inner_splits"], profile).fit(X_all[tr], y_all[tr])
+        m_lr = SmallSampleBinaryStage("lr", cfg["seed"], cfg["n_inner_splits"], profile).fit(X_all[tr], y_all[tr])
+
+        p_b = m_blend.predict_proba(X_all[te])[:, 1]
+        tau_b = get_oof_binary_threshold(
+            X_all[tr], y_all[tr], "blend", cfg["seed"], cfg["n_inner_splits"], profile, cfg["target_sens"]
+        )
+        err_b = compute_fp_fn_metrics(y_all[te], (p_b >= tau_b).astype(int))
+        rows.append({
+            "Held-Out Center": center, "n (B/Mal)": f"{int((y_all[te]==0).sum())}/{int((y_all[te]==1).sum())}",
+            "LS-SN Blend AUC": round(roc_auc_score(y_all[te], p_b), 3),
+            "LS-SN HGB AUC": round(roc_auc_score(y_all[te], m_hgb.predict_proba(X_all[te])[:, 1]), 3),
+            "Binary LR AUC": round(roc_auc_score(y_all[te], m_lr.predict_proba(X_all[te])[:, 1]), 3),
+            "LS-SN FPR%": round(err_b["fpr"] * 100, 1),
+            "LS-SN FNR%": round(err_b["fnr"] * 100, 1),
+            "FP/FN": f"{err_b['fp']}/{err_b['fn']}",
+        })
+    if not rows:
+        return None, None
+    ldf = pd.DataFrame(rows)
+    fig, ax = plt.subplots(figsize=(7.5, 3.8))
+    ldf.set_index("Held-Out Center")[["LS-SN Blend AUC", "LS-SN HGB AUC", "Binary LR AUC"]].plot(kind="bar", ax=ax, colormap="viridis", ylim=(0.5, 1.0))
+    ax.set_title("Leave-One-Center-Out (LOCO) Generalization - Benign vs. PDAC")
+    ax.set_ylabel("ROC-AUC")
+    ax.tick_params(axis="x", rotation=0)
+    plt.tight_layout()
+    return ldf, save_and_show(fig, "fig5_loco_generalization.png")
+
+
+def run_explainability_suite(df, X_df, cfg, profile, label="Track_B"):
+    y = df[cfg["target_col"]].map(cfg["target_map"]).values
+    feat_names = list(X_df.columns)
+    X = X_df.values
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=cfg["seed"])
+    tr, te = next(skf.split(X, y))
+    model = LSSNModel("blend", cfg["seed"], cfg["target_sens"], cfg["n_inner_splits"], profile)
+    model.fit(X[tr], y[tr])
+
+    if profile["shap_max_rows"] is not None and len(te) > profile["shap_max_rows"]:
+        rng = np.random.default_rng(cfg["seed"])
+        te_shap = rng.choice(te, size=profile["shap_max_rows"], replace=False)
+    else:
+        te_shap = te
+
+    figs, notes = [], []
+    if HAS_SHAP:
+        bg = shap.sample(X[tr], min(profile["shap_bg"], len(tr)), random_state=cfg["seed"])
+        sv1 = shap.PermutationExplainer(lambda z: model.stage1_.predict_proba(z)[:, 1], bg)(X[te_shap])
+        sv2 = shap.PermutationExplainer(lambda z: model.stage2_.predict_proba(z)[:, 1], bg)(X[te_shap])
+        imp1, imp2 = np.abs(sv1.values).mean(axis=0), np.abs(sv2.values).mean(axis=0)
+        top1, top2 = np.argsort(imp1)[-10:], np.argsort(imp2)[-10:]
+
+        fig, axes = plt.subplots(1, 2, figsize=(15, 4.8))
+        axes[0].barh([feat_names[i] for i in top1], imp1[top1], color="#3498db")
+        axes[0].set_title(f"LS-SN ({label}) - Stage 1 SHAP (Healthy vs. Disease)")
+        axes[0].set_xlabel("Mean |SHAP value|")
+        axes[1].barh([feat_names[i] for i in top2], imp2[top2], color="#e74c3c")
+        axes[1].set_title(f"LS-SN ({label}) - Stage 2 SHAP (Benign vs. PDAC)")
+        axes[1].set_xlabel("Mean |SHAP value|")
+        plt.tight_layout()
+        figs.append((save_and_show(fig, f"fig6_stagewise_shap_{label}.png"), f"LS-SN ({label}): Stage-wise SHAP Importance (n={len(te_shap)} test cases)"))
+
+        base_p = model.predict_proba(X[te_shap])[:, 2]
+        order = np.argsort(imp1 + imp2)[::-1]
+        ks = [0, 1, 2, 3, 5, min(8, len(feat_names))]
+        med = np.nanmedian(X[tr], axis=0)
+        drops = []
+        for k in ks:
+            Xp = X[te_shap].copy()
+            if k > 0:
+                Xp[:, order[:k]] = med[order[:k]]
+            drops.append(np.mean(np.abs(base_p - model.predict_proba(Xp)[:, 2])))
+        fig, ax = plt.subplots(figsize=(7, 3.8))
+        ax.plot(ks, drops, "o-", lw=2, color="#8e44ad")
+        ax.set_title(f"LS-SN ({label}) - XAI Faithfulness Audit (Top-k Feature Masking)")
+        ax.set_xlabel("Top SHAP Features Masked (k)")
+        ax.set_ylabel("Mean |Delta P(PDAC)|")
+        plt.tight_layout()
+        figs.append((save_and_show(fig, f"fig7_xai_faithfulness_{label}.png"), f"LS-SN ({label}): Quantitative XAI Faithfulness Curve"))
+        notes.append(f"[{label}] XAI Faithfulness: Masking top-3 SHAP features shifts P(PDAC) by {drops[3]:.3f} on average.")
+
+    probs_te = model.predict_proba(X[te_shap])
+    preds_te = predict_with_threshold(probs_te, model.tau_)
+    tp_ids = np.where((y[te_shap] == 2) & (preds_te == 2))[0]
+    fp_ids = np.where((y[te_shap] == 1) & (preds_te == 2))[0]
+
+    if HAS_LIME and (len(tp_ids) > 0 or len(fp_ids) > 0):
+        lime_bg = np.nan_to_num(X[tr][:min(5000, len(tr))], nan=0.0)
+        lime_exp = LimeTabularExplainer(lime_bg, feature_names=feat_names, class_names=cfg["class_names"], mode="classification", random_state=cfg["seed"])
+        cases = []
+        if len(tp_ids) > 0:
+            cases.append(("True Positive Case", tp_ids[0]))
+        if len(fp_ids) > 0:
+            cases.append(("False Positive Case", fp_ids[0]))
+        fig, axes = plt.subplots(1, len(cases), figsize=(7 * len(cases), 4.2))
+        if len(cases) == 1:
+            axes = [axes]
+        for ax, (ctitle, cid) in zip(axes, cases):
+            x_inst = np.nan_to_num(X[te_shap][cid], nan=0.0)
+            items = lime_exp.explain_instance(x_inst, model.predict_proba, num_features=8, labels=(2,)).as_list(label=2)[::-1]
+            lbls, vals = zip(*items)
+            ax.barh(lbls, vals, color=["#e74c3c" if v > 0 else "#2ecc71" for v in vals])
+            ax.set_title(f"LIME: {ctitle} | P(Class2)={probs_te[cid,2]:.2f}, tau={model.tau_:.2f}")
+            ax.set_xlabel("Local Contribution")
+        plt.tight_layout()
+        figs.append((save_and_show(fig, f"fig8_lime_cases_{label}.png"), f"LS-SN ({label}): LIME Local Patient Case Studies (TP & FP)"))
+
+    if len(fp_ids) > 0:
+        cid = fp_ids[0]
+        x0 = np.nan_to_num(X[te_shap][cid].copy(), nan=0.0)
+        b_med = np.nanmedian(X[tr][y[tr] == 1], axis=0)
+        for alpha in np.linspace(0.05, 1.0, 20):
+            xc = (1 - alpha) * x0 + alpha * b_med
+            p_new = model.predict_proba(xc.reshape(1, -1))[0, 2]
+            if p_new < model.tau_:
+                diffs = xc - x0
+                top_d = np.argsort(np.abs(diffs))[-4:][::-1]
+                changes = ", ".join([f"{feat_names[i]}: {x0[i]:.2f}->{xc[i]:.2f}" for i in top_d])
+                notes.append(f"[{label}] Counterfactual (FP -> Benign): P(Class2) {probs_te[cid,2]:.2f}->{p_new:.2f} | Key shifts: {changes}")
+                break
+    return figs, notes
+
+
+# =====================================================================
+# 8. MAIN EXECUTION + AUTO-SCALING + SEGMENTED PDF + AUTO-DOWNLOAD
+# =====================================================================
+df = pd.read_csv(CONFIG["csv_path"])
+df = df[df[CONFIG["target_col"]].isin(CONFIG["target_map"].keys())].copy()
+PROFILE = get_runtime_profile(len(df), has_gpu=HAS_GPU)
+y_mapped = df[CONFIG["target_col"]].map(CONFIG["target_map"])
+class_counts = {CONFIG["class_names"][k]: int(v) for k, v in y_mapped.value_counts().sort_index().items()}
+libs_str = f"SHAP={HAS_SHAP}, LIME={HAS_LIME}, CatBoost={HAS_CATBOOST}, EBM={HAS_EBM}, TabICL={HAS_TABICL}, GPU={HAS_GPU}"
+print(f"Loaded {CONFIG['name']} | N={len(df):,} | Regime: {PROFILE['regime']}")
+print(f"Libraries: {libs_str}")
+
+pdf = JournalPDFReport(f"LS-SN Model - {CONFIG['name']}")
+pdf.add_cover_page(CONFIG, PROFILE, len(df), class_counts, libs_str)
+
+# ---------------- SEGMENT 1: COHORT, MISSINGNESS & STAGE-BY-CENTER AUDIT ----------------
+print("\n=== SEGMENT 1: COHORT, MISSINGNESS & STAGE-BY-CENTER AUDIT ===")
+fig1_path = plot_segment1_cohort_audit(df, CONFIG)
+pdf.add_segment_header("Segment 1", "Cohort, Missingness, Correlation & Stage-by-Center Audit",
+                       "Structural missingness across clinical centers, Spearman collinearity, class balance, and stage distribution.")
+if CONFIG.get("center_col") and CONFIG["center_col"] in df.columns:
+    ct_df = pd.crosstab(df[CONFIG["center_col"]], y_mapped.map(dict(enumerate(CONFIG["class_names"]))), margins=True).reset_index()
+    pdf.add_dataframe_table(ct_df, "Table 1.1: Patient Distribution by Clinical Center and Diagnosis")
+
+    if CONFIG.get("stage_col") and CONFIG["stage_col"] in df.columns:
+        mal_df = df[y_mapped == 2].copy()
+        st_up = mal_df[CONFIG["stage_col"]].fillna("").astype(str).str.strip().str.upper()
+        mal_df["Stage_Group"] = np.where(
+            st_up.isin(CONFIG["early_stages"]), "Early (I-II)",
+            np.where(st_up.isin(CONFIG["late_stages"]), "Late (III-IV)", "Other/Missing")
+        )
+        st_ct = pd.crosstab(mal_df[CONFIG["center_col"]], mal_df["Stage_Group"], margins=True).reset_index()
+        print("\nStage Distribution by Center:\n", st_ct.to_string(index=False))
+        pdf.add_dataframe_table(st_ct, f"Table 1.2: {CONFIG['class_names'][2]} Stage Distribution by Clinical Center")
+
+pdf.add_figure(fig1_path, "Figure 1: Missingness heatmap, Spearman correlation heatmap, and class distribution.", max_h=105)
+
+# ---------------- SEGMENT 2: FULL COHORT (TRACK A + NO-AGE ABLATION) ----------------
+print("\n=== SEGMENT 2: FULL COHORT (TIER 1 / TRACK A) ===")
+X_full = {
+    "t1": build_features(df, CONFIG, PROFILE, include_age=True, include_tier2=False),
+    "no_age": build_features(df, CONFIG, PROFILE, include_age=False, include_tier2=False),
+}
+full_models = {
+    "LR Flat (Track A)": ("t1", lambda s: TunedFlatBaseline("lr", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE)),
+    "HGB Flat (Track A)": ("t1", lambda s: TunedFlatBaseline("hgb", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE)),
+    "LS-SN Model-HGB (Track A)": ("t1", lambda s: LSSNModel("hgb", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE)),
+    "LS-SN Model (Track A)": ("t1", lambda s: LSSNModel("blend", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE)),
+    "LS-SN Model (Track A, No-Age)": ("no_age", lambda s: LSSNModel("blend", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE)),
+}
+if PROFILE["use_svm"]:
+    full_models["SVM-RBF Flat (Track A)"] = ("t1", lambda s: TunedFlatBaseline("svm", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE))
+if HAS_EBM and PROFILE["use_ebm"]:
+    full_models["EBM Glass-Box (Track A)"] = ("t1", lambda s: TunedFlatBaseline("ebm", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE))
+if HAS_CATBOOST:
+    full_models["CatBoost Flat (Track A)"] = ("t1", lambda s: TunedFlatBaseline("catboost", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE))
+if HAS_TABICL and PROFILE["use_tabicl"]:
+    full_models["TabICL Foundation (Track A)"] = ("t1", lambda s: TunedFlatBaseline("tabicl", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], PROFILE))
+
+res_full = evaluate_models(df, X_full, full_models, CONFIG, PROFILE)
+df_full_disc, df_full_clin = summarize_results_split_df(res_full)
+df_full_stage = summarize_stage_audit_df(res_full)
+print("\n", pd.concat([df_full_disc, df_full_clin.drop(columns=["Model"])], axis=1).to_string(index=False))
+if not df_full_stage.empty:
+    print("\nEarly vs. Late Stage Sensitivity Audit (Track A):\n", df_full_stage.to_string(index=False))
+fig2a_disc, fig2a_cm = plot_segment_discrimination_and_errors(res_full, "Track A (Full Cohort)", "fig2a_track_a_full", CONFIG["class_names"])
+
+pdf.add_segment_header("Segment 2", "Full Cohort Evaluation - Tier 1 / Track A (Non-Invasive)",
+                       f"Regime: {PROFILE['regime']} (N={len(df):,}), No-Age ablation, Early vs. Late Stage Audit, FP/FN audit, ROC/PR, and heatmaps.")
+pdf.add_dataframe_table(df_full_disc, "Table 2.1A: Track A Full Cohort - Classification & Discrimination Metrics")
+pdf.add_dataframe_table(df_full_clin, "Table 2.1B: Track A Full Cohort - Clinical Error (FP/FN) & Calibration Metrics")
+if not df_full_stage.empty:
+    pdf.add_dataframe_table(df_full_stage, "Table 2.2: Early-Stage (I-II) vs. Late-Stage (III-IV) Sensitivity Audit (@tau, 95% Wilson CI)")
+pdf.add_callout_box("Segment 2 - Out-of-Fold False Positive / False Negative Audit (@tau)", format_fp_fn_lines(res_full))
+pdf.add_figure(fig2a_disc, "Figure 2A: Track A ROC/PR curves, FPR vs. FNR & FP:FN ratio bar chart, and Macro-F1 distribution.", max_h=140)
+pdf.add_figure(fig2a_cm, "Figure 2B: LS-SN Model Track A 3x3 Normalized Confusion Matrix Heatmaps (@tau vs. @argmax).", max_h=115)
+
+# ---------------- SEGMENT 2B: SINGLE-CENTER AUDIT ----------------
+ccol, pcenter = CONFIG.get("center_col"), CONFIG.get("primary_center")
+export_dfs = [df_full_disc.assign(Segment="Track A Full")]
+if ccol and pcenter and ccol in df.columns:
+    print(f"\n=== SEGMENT 2B: SINGLE-CENTER AUDIT ({pcenter}) ===")
+    df_sc = df[df[ccol].astype(str) == pcenter].copy()
+    sc_profile = get_runtime_profile(len(df_sc), has_gpu=HAS_GPU)
+    X_sc = {"t1": build_features(df_sc, CONFIG, sc_profile, include_age=True, include_tier2=False)}
+    sc_models = {
+        f"LR Flat ({pcenter})": ("t1", lambda s: TunedFlatBaseline("lr", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], sc_profile)),
+        f"LS-SN Model-HGB ({pcenter})": ("t1", lambda s: LSSNModel("hgb", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], sc_profile)),
+        f"LS-SN Model ({pcenter})": ("t1", lambda s: LSSNModel("blend", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], sc_profile)),
+    }
+    res_sc = evaluate_models(df_sc, X_sc, sc_models, CONFIG, sc_profile)
+    df_sc_disc, df_sc_clin = summarize_results_split_df(res_sc)
+    df_sc_stage = summarize_stage_audit_df(res_sc)
+    export_dfs.append(df_sc_disc.assign(Segment=f"{pcenter}-Only"))
+    print("\n", pd.concat([df_sc_disc, df_sc_clin.drop(columns=["Model"])], axis=1).to_string(index=False))
+    fig2b_disc, fig2b_cm = plot_segment_discrimination_and_errors(res_sc, f"{pcenter}-Only Single Center", "fig2b_single_center", CONFIG["class_names"])
+
+    pdf.add_segment_header("Segment 2B", f"Single-Center Confounding Audit ({pcenter}-Only, n={len(df_sc):,})",
+                           "Eliminates multi-center healthy-control confounding by evaluating strictly within the primary center.")
+    pdf.add_dataframe_table(df_sc_disc, f"Table 2B.1A: {pcenter}-Only - Classification & Discrimination Metrics")
+    pdf.add_dataframe_table(df_sc_clin, f"Table 2B.1B: {pcenter}-Only - Clinical Error (FP/FN) & Calibration Metrics")
+    if not df_sc_stage.empty:
+        pdf.add_dataframe_table(df_sc_stage, f"Table 2B.2: {pcenter}-Only Early (I-II) vs. Late (III-IV) Stage Sensitivity Audit")
+    pdf.add_callout_box(f"Segment 2B ({pcenter}-Only) - Out-of-Fold FP / FN Audit (@tau)", format_fp_fn_lines(res_sc))
+    pdf.add_figure(fig2b_disc, f"Figure 2C: {pcenter}-Only ROC/PR, FPR vs. FNR & FP:FN ratio, and Macro-F1 distribution.", max_h=140)
+    pdf.add_figure(fig2b_cm, f"Figure 2D: LS-SN Model {pcenter}-Only Confusion Matrix Heatmaps (@tau vs. @argmax).", max_h=115)
+
+# ---------------- SEGMENT 3: MATCHED TIER 1 vs TIER 2 (TRACK B) ----------------
+t2_cols = [c for c in CONFIG["tier2_biomarkers"] if c in df.columns]
+if t2_cols:
+    print("\n=== SEGMENT 3: MATCHED TIER 1 vs TIER 2 (TRACK B) ===")
+    sub = df.dropna(subset=t2_cols).copy()
+    sub_profile = get_runtime_profile(len(sub), has_gpu=HAS_GPU)
+    X_sub = {
+        "t1": build_features(sub, CONFIG, sub_profile, include_age=True, include_tier2=False),
+        "t2": build_features(sub, CONFIG, sub_profile, include_age=True, include_tier2=True),
+    }
+    sub_models = {
+        "LS-SN Model Track A (Matched)": ("t1", lambda s: LSSNModel("blend", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], sub_profile)),
+        "LR Flat (Track B)": ("t2", lambda s: TunedFlatBaseline("lr", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], sub_profile)),
+        "HGB Flat (Track B)": ("t2", lambda s: TunedFlatBaseline("hgb", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], sub_profile)),
+        "LS-SN Model (Track B)": ("t2", lambda s: LSSNModel("blend", s, CONFIG["target_sens"], CONFIG["n_inner_splits"], sub_profile)),
+    }
+    res_sub = evaluate_models(sub, X_sub, sub_models, CONFIG, sub_profile)
+    df_sub_disc, df_sub_clin = summarize_results_split_df(res_sub)
+    df_sub_stage = summarize_stage_audit_df(res_sub)
+    export_dfs.append(df_sub_disc.assign(Segment="Matched Subset"))
+    print("\n", pd.concat([df_sub_disc, df_sub_clin.drop(columns=["Model"])], axis=1).to_string(index=False))
+    if not df_sub_stage.empty:
+        print("\nEarly vs. Late Stage Sensitivity Audit (Matched Subset):\n", df_sub_stage.to_string(index=False))
+    fig3_disc, fig3_cm = plot_segment_discrimination_and_errors(res_sub, "Matched Track A vs. Track B", "fig3_track_b_matched", CONFIG["class_names"])
+
+    stat_df = None
+    if PROFILE["cv_mode"] != "holdout" and sub_profile["cv_mode"] != "holdout":
+        comps = [
+            ("Track A: LS-SN Model vs LR", res_full["LS-SN Model (Track A)"], res_full["LR Flat (Track A)"]),
+            ("Track A: LS-SN Model vs HGB", res_full["LS-SN Model (Track A)"], res_full["HGB Flat (Track A)"]),
+            ("Track B: LS-SN Model vs LR-B", res_sub["LS-SN Model (Track B)"], res_sub["LR Flat (Track B)"]),
+            ("Track B: LS-SN Model vs HGB-B", res_sub["LS-SN Model (Track B)"], res_sub["HGB Flat (Track B)"]),
+            ("Subset: Track B vs Matched Track A", res_sub["LS-SN Model (Track B)"], res_sub["LS-SN Model Track A (Matched)"]),
+        ]
+        ts, raw_ps = zip(*[nadeau_bengio_ttest(a["folds"]["macro_f1"], b["folds"]["macro_f1"], a["n_train"], a["n_test"]) for _, a, b in comps])
+        stat_df = pd.DataFrame([
+            {"Comparison": lbl, "t-stat": f"{t:+.3f}", "p_raw": f"{p:.4f}", "p_holm": f"{pa:.4f}", "Significant (a=0.05)": "Yes" if pa < 0.05 else "No"}
+            for (lbl, _, _), t, p, pa in zip(comps, ts, raw_ps, holm_bonferroni(raw_ps))
+        ])
+
+    util_models = [
+        ("LS-SN Model Track A", res_full["LS-SN Model (Track A)"]),
+        ("LS-SN Model Track A (Matched)", res_sub["LS-SN Model Track A (Matched)"]),
+        ("LS-SN Model Track B", res_sub["LS-SN Model (Track B)"]),
+    ]
+    prev_rows = []
+    for lbl, info in util_models:
+        s_m, sp_m = float(np.mean(info["folds"]["pdac_sens"])), float(np.mean(info["folds"]["pdac_spec"]))
+        for pr in CONFIG["prevalences"]:
+            ppv, npv = ppv_npv_at_prevalence(s_m, sp_m, pr)
+            prev_rows.append({"Model": lbl, "Prevalence%": f"{pr*100:.1f}%", "Sens%": f"{s_m*100:.1f}%", "Spec%": f"{sp_m*100:.1f}%", "PPV%": f"{ppv*100:.2f}%", "NPV%": f"{npv*100:.2f}%"})
+    prev_df = pd.DataFrame(prev_rows)
+    fig3_util = plot_segment3_clinical_utility(util_models)
+
+    pdf.add_segment_header("Segment 3", f"Matched Tier 1 vs. Tier 2 / Track B & Clinical Utility (n={len(sub):,})",
+                           "Direct matched comparison, Early-Stage Audit, statistical tests, Calibration, Decision Curve Analysis, and PPV/NPV.")
+    pdf.add_dataframe_table(df_sub_disc, "Table 3.1A: Matched Complete-Case Subset - Classification & Discrimination Metrics")
+    pdf.add_dataframe_table(df_sub_clin, "Table 3.1B: Matched Complete-Case Subset - Clinical Error (FP/FN) & Calibration Metrics")
+    if not df_sub_stage.empty:
+        pdf.add_dataframe_table(df_sub_stage, "Table 3.2: Matched Subset Early-Stage (I-II) vs. Late-Stage (III-IV) Sensitivity Audit")
+    pdf.add_callout_box("Segment 3 - Matched Subset Out-of-Fold FP / FN Audit (@tau)", format_fp_fn_lines(res_sub))
+    if stat_df is not None:
+        pdf.add_dataframe_table(stat_df, "Table 3.3: Declared Macro-F1 Statistical Tests (Nadeau-Bengio + Holm)")
+    pdf.add_figure(fig3_disc, "Figure 3A: Matched Track A vs. Track B ROC/PR, FPR vs. FNR & FP:FN ratio, and Macro-F1.", max_h=140)
+    pdf.add_figure(fig3_cm, "Figure 3B: LS-SN Model Track B Confusion Matrix Heatmaps (@tau vs. @argmax).", max_h=110)
+    pdf.add_dataframe_table(prev_df, "Table 3.4: Bayes Prevalence-Adjusted PPV & NPV Across Screening Prevalences")
+    pdf.add_figure(fig3_util, "Figure 3C: Calibration Reliability Curve, Decision Curve Analysis (DCA), and PPV vs. Prevalence.", max_h=115)
+
+    # ---------------- SEGMENT 4: REFLEX TRIAGE & LOCO ----------------
+    print("\n=== SEGMENT 4: REFLEX TRIAGE & LOCO GENERALIZATION ===")
+    reflex_df, fig4_reflex = run_reflex_triage_analysis(res_sub["LS-SN Model Track A (Matched)"], res_sub["LS-SN Model (Track B)"])
+    loco_df, fig5_loco = run_loco_with_chart(df, CONFIG, PROFILE)
+
+    pdf.add_segment_header("Segment 4", "LS-SN Reflex Two-Tier Triage & Leave-One-Center-Out (LOCO) Generalization",
+                           "Out-of-fold selective Tier-2 escalation to reduce blood tests while preserving sensitivity, plus inner-OOF LOCO.")
+    pdf.add_dataframe_table(reflex_df, "Table 4.1: Reflex Triage Operating Points (Escalation Rate, Blood Tests Saved, FPR/FNR & FP:FN)")
+    pdf.add_figure(fig4_reflex, "Figure 4A: LS-SN Reflex Triage Trade-off (Tier-2 Blood Tests Saved vs. Sensitivity, Specificity & FPR).", max_h=100)
+    if loco_df is not None:
+        pdf.add_dataframe_table(loco_df, "Table 4.2: Leave-One-Center-Out (LOCO) Generalization - Benign vs. PDAC (Track A, Inner-OOF tau)")
+        pdf.add_figure(fig5_loco, "Figure 4B: LOCO Cross-Center Generalization AUC Comparison.", max_h=100)
+
+# ---------------- SEGMENT 5: EXPLAINABILITY & XAI AUDIT ----------------
+print("\n=== SEGMENT 5: EXPLAINABILITY & XAI FAITHFULNESS AUDIT ===")
+xai_figs_a, xai_notes_a = run_explainability_suite(df, X_full["t1"], CONFIG, PROFILE, label="Track_A")
+xai_figs_b, xai_notes_b = run_explainability_suite(sub, X_sub["t2"], CONFIG, sub_profile, label="Track_B") if t2_cols else ([], [])
+
+pdf.add_segment_header("Segment 5", "Explainability & Quantitative XAI Faithfulness Audit",
+                       "Stage-wise SHAP importance, top-k feature-masking faithfulness curves, LIME patient case studies, and counterfactuals.")
+all_xai_notes = xai_notes_a + xai_notes_b
+if all_xai_notes:
+    pdf.add_callout_box("Quantitative XAI Faithfulness & Counterfactual Findings", all_xai_notes)
+for fpath, cap in xai_figs_a + xai_figs_b:
+    pdf.add_figure(fpath, cap, max_h=110)
+
+# ---------------- EXPORT TABLES & AUTO-DOWNLOAD PDF ----------------
+all_tables = pd.concat(export_dfs, ignore_index=True)
+all_tables.to_csv("tables/ls_sn_model_results.csv", index=False)
+with open("tables/ls_sn_model_results.tex", "w") as f:
+    f.write(all_tables.to_latex(index=False))
+
+pdf_path = CONFIG["pdf_filename"]
+pdf.output(pdf_path)
+print(f"\nSaved segmented PDF report to: {pdf_path}")
+
+try:
+    from google.colab import files
+    files.download(pdf_path)
+    print("Colab browser download triggered.")
+except ImportError:
+    print(f"Not running in Google Colab - open '{pdf_path}' directly from your working directory.")
