@@ -1,17 +1,35 @@
 MIT License
-
-Copyright (c) 2026 LABIBSIDDIKY
-
+Copyright (c) 2026 Saiful Siddiky Labib, Shah Naohaj Khan
+Department of Computer Science, Southeast University
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
-
+1. Attribution and Notice Preservation:
 The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
+copies or substantial portions of the Software, whether distributed in source,
+compiled, containerized, or derivative forms.
+2. Scope of Permitted Use:
+Subject to the conditions herein, this license grants worldwide, royalty-free,
+non-exclusive rights to execute, reproduce, adapt, benchmark, integrate, and
+redistribute the Software for academic research, educational instruction,
+reproducibility audits, and commercial or non-commercial software engineering.
+3. Third-Party Dataset Terms:
+This license governs the LS-SN benchmarking codebase, evaluation scripts,
+documentation, and manuscript artifacts authored by Saiful Siddiky Labib and
+Shah Naohaj Khan. Underlying clinical biomarker datasets referenced by this
+repository (including Debernardi et al., PLOS Medicine, 2020) remain subject
+to their respective original data-sharing licenses, attribution rules, and
+institutional terms of use.
+4. Research-Only and Clinical Non-Deployment Disclaimer:
+The Software implements statistical machine learning benchmarks, probability
+calibration routines, and exploratory triage simulations for scientific
+investigation only. It is NOT a cleared or approved medical device, diagnostic
+assay, or clinical decision-support system, and MUST NOT be used to guide
+patient diagnosis, clinical triage, or treatment decisions without independent
+prospective validation and appropriate regulatory authorization.
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
